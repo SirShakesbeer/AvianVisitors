@@ -2,12 +2,16 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '17 3 1 * *'
+    - cron: '17 3 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: write
   issues: write
+
+concurrency:
+  group: avianvisitors-upstream-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -24,30 +28,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          UPSTREAM_REPOSITORY: mcguirepr89/BirdNET-Pi
+          UPSTREAM_REPOSITORY: Twarner491/AvianVisitors
+          UPSTREAM_BRANCH: avian-visitors
         run: |
           set -euo pipefail
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
-          git fetch --no-tags upstream main
+          git fetch --no-tags upstream \
+            "${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
 
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo 'Fork is already up to date with upstream/main.'
+          upstream_ref="upstream/${UPSTREAM_BRANCH}"
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date with ${UPSTREAM_REPOSITORY}/${UPSTREAM_BRANCH}."
             exit 0
           fi
 
-          upstream_commit=$(git rev-parse upstream/main)
+          upstream_commit=$(git rev-parse "$upstream_ref")
           local_commit=$(git rev-parse HEAD)
           echo "Syncing ${local_commit} with upstream ${upstream_commit}."
 
-          if ! git merge --no-edit upstream/main; then
+          if ! git merge --no-edit "$upstream_ref"; then
+            conflicts=$(git diff --name-only --diff-filter=U || true)
             git merge --abort
-            gh issue create \
-              --title 'Upstream sync requires manual conflict resolution' \
-              --body "The monthly sync could not merge mcguirepr89/BirdNET-Pi/main into ${DEFAULT_BRANCH}. Resolve the conflicts locally and close this issue afterwards."
+            issue_title='AvianVisitors upstream sync needs conflict resolution'
+            open_issues=$(gh issue list --state open --search "\"${issue_title}\" in:title" --json number --jq 'length')
+            if [ "$open_issues" -eq 0 ]; then
+              gh issue create \
+                --title "$issue_title" \
+                --body "$(printf 'The weekly sync could not merge %s/%s into `%s`.\n\nConflicting files:\n%s\n\nResolve by keeping the incoming upstream functionality and reapplying the German frontend, then close this issue.' \
+                  "$UPSTREAM_REPOSITORY" "$UPSTREAM_BRANCH" "$DEFAULT_BRANCH" "$conflicts")"
+            fi
             exit 1
           fi
 
+          if [ "$local_commit" = "$upstream_commit" ]; then
+            echo 'No fork-only changes remain to push.'
+            exit 0
+          fi
           git push origin "HEAD:${DEFAULT_BRANCH}"

@@ -397,7 +397,7 @@ assert.equal(scopePillNodes.returnToEducators.hidden, false,
   'an unavailable capability retains a safe route back to Educators');
 assert.doesNotMatch(html, /educatorScopeLabel|educator-scope-pill/,
   'the public header contains no private folder or listening-period name');
-assert.match(html, /id="returnToEducators" href="#admin=educators" aria-label="back to educators"[\s\S]*>\s*educators\s*<\/a>/,
+assert.match(html, /id="returnToEducators" href="#admin=educators" aria-label="zur Pädagogik"[\s\S]*>\s*Pädagogik\s*<\/a>/,
   'the scoped back control exactly mirrors the terse collage component');
 
 function backRouteContext(accessState, available) {
@@ -674,21 +674,21 @@ const activeContext = {
 vm.createContext(activeContext);
 vm.runInContext(functionSource('educatorActiveHtml'), activeContext);
 const startMarkup = activeContext.educatorActiveHtml(null);
-assert.match(startMarkup, /id="educatorStart"[\s\S]*New listening period[\s\S]*id="educatorStartName"[\s\S]*value="Biology 2"/,
+assert.match(startMarkup, /id="educatorStart"[\s\S]*Neuer Hörzeitraum[\s\S]*id="educatorStartName"[\s\S]*value="Biology 2"/,
   'idle state offers one named listening-period form with its preserved draft');
-assert.match(startMarkup, /placeholder="session name"[\s\S]*type="submit" data-educator-start-submit data-has-name="true" aria-label="Start new listening period"[\s\S]*<svg/,
+assert.match(startMarkup, /placeholder="Name des Hörzeitraums"[\s\S]*type="submit" data-educator-start-submit data-has-name="true" aria-label="Neuen Hörzeitraum starten"[\s\S]*<svg/,
   'the form exposes a compact accessible arrow submit control');
 activeContext.educatorStartDraft = '';
 const blankStartMarkup = activeContext.educatorActiveHtml(null);
-assert.match(blankStartMarkup, /placeholder="session name"[\s\S]*data-has-name="false" aria-label="Start new listening period with date and time"/,
+assert.match(blankStartMarkup, /placeholder="Name des Hörzeitraums"[\s\S]*data-has-name="false" aria-label="Neuen Hörzeitraum mit Datum und Uhrzeit starten"/,
   'blank Start remains available and explains the server date and time default');
 assert.doesNotMatch(blankStartMarkup, /data-educator-start-submit[^>]*disabled/,
   'the subtle blank arrow remains a real submit control');
 const running = activeContext.educatorActiveHtml({ id: c1, name: 'Biology', status: 'running', folder_id: null });
 assert.match(running, /data-educator-action="pause"/, 'running state offers Pause');
 assert.match(running, /data-educator-action="stop"/, 'running state offers Stop');
-assert.match(running, /aria-label="Pause Biology"/, 'Pause names its active listening period');
-assert.match(running, /aria-label="Stop Biology"/, 'Stop names its active listening period');
+assert.match(running, /aria-label="Pausieren: Biology"/, 'Pause names its active listening period');
+assert.match(running, /aria-label="Beenden: Biology"/, 'Stop names its active listening period');
 assert.match(running, /data-educator-menu-kind="active"/, 'the active period exposes the same compact action menu');
 assert.doesNotMatch(running, /<select|data-move-capture/, 'the active card has no permanently visible folder select');
 const paused = activeContext.educatorActiveHtml({ id: c1, name: 'Biology', status: 'paused', folder_id: null });
@@ -878,6 +878,7 @@ const loadingNodes = {
   educatorDataLoading: { hidden: true },
 };
 const transactionContext = {
+  window: {},
   AUTOMATIC_EDUCATOR_SCOPE_ID: 'active',
   EDUCATOR_SCOPE_KEY: 'scope',
   educatorScopeGeneration: 3,
@@ -914,7 +915,7 @@ const transactionContext = {
   stopModalAudio() {},
   scopedFetchJson(action) {
     if (action === 'recent' && failScopedRecent) return Promise.reject(new Error('scope B unavailable'));
-    return Promise.resolve({ action, site_name: action === 'recent' ? 'School' : undefined });
+    return Promise.resolve({ action, species: [], site_name: action === 'recent' ? 'School' : undefined });
   },
   educatorBatchIsCurrent() { return true; },
   applySiteName() {},
@@ -1086,7 +1087,7 @@ assert.match(apt, /educatorOlderBusy \? ' disabled aria-busy="true"'/,
   'the loading pagination control exposes its busy state and rejects duplicate activation');
 assert.match(apt, /educatorCaptureArchiveRevision !== next\.state_revision/, 'revision changes invalidate paged captures');
 assert.match(apt, /educatorCaptureOrder = educatorCaptureOrder\.concat\(incoming\)/, 'older pages append with ID deduplication');
-assert.match(apt, /total \? 'Load older/, 'folder counts stay honest when older rows are not loaded');
+assert.match(apt, /total \? 'Lade ältere Einträge, um Hörzeiträume zu sehen\./, 'folder counts stay honest when older rows are not loaded');
 const folderContext = {
   educatorEditing: null,
   educatorRenameHtml(kind, folder) { return `<span>${folder.name}</span>`; },
@@ -1101,25 +1102,25 @@ vm.createContext(folderContext);
 vm.runInContext(functionSource('educatorFolderGroup'), folderContext);
 const largeFolder = folderContext.educatorFolderGroup({ id: f1, name: 'Biology', capture_count: 150 },
   [{ id: c1 }], 150);
-assert.match(largeFolder, /educator-count">1 of 150</, 'paged folder headings show loaded and authoritative totals');
-assert.match(largeFolder, /aria-label="View Biology\. 1 of 150 listening periods loaded\."/,
+assert.match(largeFolder, /educator-count">1 von 150</, 'paged folder headings show loaded and authoritative totals');
+assert.match(largeFolder, /aria-label="Ordner Biology\. 1 von 150 Hörzeiträume geladen\."/,
   'paged folder View exposes its visible loaded and authoritative totals');
 assert.match(largeFolder, /data-educator-menu-kind="folder"/, 'folder actions live behind one accessible menu button');
 assert.match(largeFolder, /data-folder-toggle=.*aria-expanded="true".*aria-controls=/,
   'folder contents have an independent labelled collapse control');
 assert.doesNotMatch(largeFolder, />Remove</, 'folder Remove is not a permanent visible control');
 assert.match(folderContext.educatorFolderGroup({ id: f1, name: 'Biology' }, [{ id: c1 }, { id: c2 }], 2),
-  /aria-label="View Biology\. 2 listening periods\."/,
+  /aria-label="Ordner Biology\. 2 Hörzeiträume\."/,
   'ordinary folder View exposes its complete visible count');
 assert.match(folderContext.educatorFolderGroup({ id: f1, name: 'Biology' }, [{ id: c1 }], 1),
-  /aria-label="View Biology\. 1 listening period\."/,
+  /aria-label="Ordner Biology\. 1 Hörzeitraum\."/,
   'single-period folder View uses honest singular count copy');
 assert.match(folderContext.educatorFolderGroup({ id: f1, name: 'Biology' }, [], 0),
-  /aria-label="View Biology\. 0 listening periods\."/,
+  /aria-label="Ordner Biology\. 0 Hörzeiträume\."/,
   'empty folder View exposes its visible zero count');
 assert.doesNotMatch(functionSource('paintEducators'), /educatorFolderGroup\(null/,
   'unfiled listening periods render as loose rows instead of a fake folder');
-assert.match(functionSource('paintEducators'), /<ol class="educator-unfiled" aria-label="Unfiled listening periods">[\s\S]*unfiled\.map\(educatorCaptureRow\)/,
+assert.match(functionSource('paintEducators'), /<ol class="educator-unfiled" aria-label="Nicht abgelegte Hörzeiträume">[\s\S]*unfiled\.map\(educatorCaptureRow\)/,
   'loose unfiled periods retain an accessible list name');
 const captureContext = {
   educatorEditing: null,
@@ -1136,7 +1137,7 @@ vm.runInContext(functionSource('educatorCaptureRow'), captureContext);
 const captureMarkup = captureContext.educatorCaptureRow({
   id: c1, name: 'Period 3', folder_id: null, detection_count: 2, species_count: 1,
 });
-assert.match(captureMarkup, /aria-label="View Period 3\. Duration 1:05\. 1 bird\. 2 calls\. Started Sep 1, 9:00 AM\."/,
+assert.match(captureMarkup, /aria-label="Period 3 ansehen\. Dauer: 1:05\. 1 Vogel\. 2 Erkennungen\. Beginn: Sep 1, 9:00 AM\."/,
   'capture View exposes every visible metadata value in its accessible name');
 assert.match(captureMarkup, /class="sr-only" role="heading" aria-level="3"[^>]*data-capture-heading[^>]*>Period 3<\/span>/,
   'each saved listening period retains a separate accessible heading outside its button');
@@ -1149,7 +1150,7 @@ const unknownCountMarkup = captureContext.educatorCaptureRow({
 });
 assert.doesNotMatch(unknownCountMarkup, /0 calls|0 birds/,
   'saved periods with unavailable counts never render fake zero totals');
-assert.match(unknownCountMarkup, /Bird count unavailable\. Call count unavailable\./,
+assert.match(unknownCountMarkup, /Vogelanzahl nicht verfügbar\. Erkennungsanzahl nicht verfügbar\./,
   'unavailable metadata is stated honestly in the row accessible name');
 
 const menuItemsContext = {
@@ -1161,13 +1162,13 @@ const menuItemsContext = {
 vm.createContext(menuItemsContext);
 vm.runInContext(functionSource('educatorActionMenuItems'), menuItemsContext);
 const activeMenu = menuItemsContext.educatorActionMenuItems('active');
-assert.match(activeMenu, /data-icon="move"[\s\S]*<span>Move<\/span>[\s\S]*data-icon="rename"[\s\S]*<span>Rename<\/span>/,
+assert.match(activeMenu, /data-icon="move"[\s\S]*<span>Verschieben<\/span>[\s\S]*data-icon="rename"[\s\S]*<span>Umbenennen<\/span>/,
   'the active menu contains icon-led Move and Rename actions');
 assert.doesNotMatch(activeMenu, /Remove/, 'the active listening period cannot be removed while active');
 const savedMenu = menuItemsContext.educatorActionMenuItems('capture');
-assert.match(savedMenu, /<span>Move<\/span>[\s\S]*<span>Rename<\/span>[\s\S]*<span>Remove<\/span>/,
+assert.match(savedMenu, /<span>Verschieben<\/span>[\s\S]*<span>Umbenennen<\/span>[\s\S]*<span>Entfernen<\/span>/,
   'saved listening periods expose the complete compact action set');
-assert.match(menuItemsContext.educatorActionMenuItems('pane'), /Create new folder/,
+assert.match(menuItemsContext.educatorActionMenuItems('pane'), /Neuen Ordner erstellen/,
   'the saved-pane menu exposes the accessible Create new folder path');
 
 const viewHandlers = {};
@@ -1772,7 +1773,7 @@ for (const response of [
     `${response.label} response scrubs the fresh shared scope`);
   assert.equal(sharedScopeContext.educatorScopeBlocked, true,
     `${response.label} response leaves its shared scope fail closed`);
-  assert.equal(sharedScopeLoading.educatorDataLoading.textContent, 'listening period unavailable',
+  assert.equal(sharedScopeLoading.educatorDataLoading.textContent, 'Hörzeitraum nicht verfügbar',
     `${response.label} response resolves the indefinite loading message`);
   assert.equal(sharedScopeFallbacks, 0,
     `${response.label} response never exposes station-wide data`);
@@ -2015,7 +2016,7 @@ assert.equal(terminalCanvas.attrs['aria-hidden'], 'true',
   'the failed stream canvas leaves the accessibility tree after focus moves');
 assert.equal('tabindex' in terminalCanvas.attrs, false,
   'the failed stream canvas is no longer keyboard reachable');
-assert.equal(terminalButton.attrs['aria-label'], 'Retry live audio',
+assert.equal(terminalButton.attrs['aria-label'], 'Live-Audio erneut versuchen',
   'the focus destination exposes the terminal Retry action');
 
 let blessingPlayCalls = 0;
@@ -2325,7 +2326,7 @@ const folderWorkflowContext = {
   },
   wireEducatorExport() {},
   finishEducatorAction(message) {
-    assert.equal(message, 'Folder created.', 'a successful folder workflow reports its result');
+    assert.equal(message, 'Ordner erstellt.', 'a successful folder workflow reports its result');
     folderFinishCalls += 1;
     folderWorkflowContext.rememberEducatorFocus();
     draftsAtAuthoritativeReload.push(folderWorkflowContext.educatorFolderDraft);
@@ -2657,7 +2658,7 @@ const startWorkflowContext = {
   educatorScopeForEntity(entity, revision) { return { id: entity.id, label: entity.name, revision }; },
   applyEducatorScope(scope, options) { startScope = { scope, options }; },
   finishEducatorAction(message) {
-    assert.equal(message, 'Listening period started.');
+    assert.equal(message, 'Hörzeitraum gestartet.');
     startFinishes += 1;
     return Promise.resolve();
   },
@@ -3019,7 +3020,7 @@ const displayMarkupContext = { displayModeEnabled() { return false; } };
 vm.createContext(displayMarkupContext);
 vm.runInContext(functionSource('educatorDisplayHtml'), displayMarkupContext);
 const displayMarkup = displayMarkupContext.educatorDisplayHtml();
-assert.match(displayMarkup, /Hide page controls until you move to an edge\./,
+assert.match(displayMarkup, /Seitensteuerung ausblenden, bis du den Mauszeiger an einen Rand bewegst\./,
   'Display Mode explains the lightweight edge-reveal behavior');
 assert.match(displayMarkup, /role="switch"[\s\S]*aria-disabled="false"[\s\S]*data-display-mode/,
   'Display Mode is available without a Fullscreen API');
@@ -3399,12 +3400,12 @@ const menuMarkupContext = { escHtml: String };
 vm.createContext(menuMarkupContext);
 vm.runInContext(functionSource('menuItemMarkup'), menuMarkupContext);
 assert.match(menuMarkupContext.menuItemMarkup({
-  label: 'educators', href: '/#admin=educators', native: true, full: true,
-}), /^<a class="full" href="\/#admin=educators"><span>educators<\/span><\/a>$/,
+  label: 'Pädagogik', href: '/#admin=educators', native: true, full: true,
+}), /^<a class="full" href="\/#admin=educators"><span>Pädagogik<\/span><\/a>$/,
   'Educators renders as the conditional full-width fifth menu row without hidden metadata');
 assert.match(css, /\.menu-links a\.full\s*\{\s*grid-column:\s*1 \/ -1/,
   'the conditional Educators row spans the existing two-column drawer grid');
-assert.match(apt, /educators:\s*'Educators'/, 'the admin title is a fixed label without profile identifiers');
+assert.match(apt, /educators:\s*'Pädagogik'/, 'the admin title is a fixed label without profile identifiers');
 let displayDisabled = false;
 let adminClosed = false;
 let menuRefreshed = false;
@@ -3500,7 +3501,7 @@ assert.match(functionSource('educatorLoad'), /error\.status === 404[\s\S]*disabl
 assert.match(apt, /event\.preventDefault\(\)[\s\S]*event\.stopPropagation\(\)/,
   'a hidden touch edge reveals controls without activating a card below it');
 
-assert.match(html, /id="returnToEducators" href="#admin=educators" aria-label="back to educators" hidden[\s\S]*educators\s*<\/a>/,
+assert.match(html, /id="returnToEducators" href="#admin=educators" aria-label="zur Pädagogik" hidden[\s\S]*Pädagogik\s*<\/a>/,
   'scoped public views use the same terse top-left Back component as collage');
 assert.doesNotMatch(html, /educatorScopePill|educatorScopeLabel/,
   'private listening-period and folder names have no public top-chrome surface');
@@ -3630,7 +3631,7 @@ assert.match(apt, /educatorLiveWideQuery\.addEventListener\('change', syncEducat
   'the live controller responds to breakpoint changes after initial mount');
 assert.match(functionSource('paintEducators'), /liveAudioController\.mount\(liveHost, educatorLiveMountOptions\(\)\)/,
   'initial Educators paint uses the same responsive live options as resize');
-assert.match(functionSource('educatorMoreButton'), /aria-haspopup="menu"[\s\S]*aria-expanded="false"[\s\S]*aria-label="Actions for/,
+assert.match(functionSource('educatorMoreButton'), /aria-haspopup="menu"[\s\S]*aria-expanded="false"[\s\S]*aria-label="Aktionen für/,
   'every three-dot row action has an accessible name and menu semantics');
 assert.match(functionSource('educatorMoreButton'), /ICON_MORE_VERTICAL/,
   'row menus use the shared vertical-ellipsis SVG icon');
@@ -3929,7 +3930,7 @@ assert.equal(unavailableCallCell.textContent, 'n/a');
 assert.equal(unavailableCompactCell.textContent, 'n/a');
 assert.equal(unavailableRow.attrs['data-count-unavailable'], 'true',
   'only the over-budget row receives the unavailable marker');
-assert.match(unavailableView.attrs['aria-label'], /Bird and call counts unavailable/,
+assert.match(unavailableView.attrs['aria-label'], /Vogel- und Erkennungsanzahl nicht verfügbar/,
   'the unavailable row exposes an honest accessible summary');
 
 countNow = 3000;
@@ -4110,7 +4111,9 @@ assert.equal(countCells.view.label, 'View Period 3. 4 birds. 9 calls.',
 assert.equal(pendingCountRemoved, 1, 'the patched row leaves the pending observation set');
 assert.match(functionSource('suspendEducatorScopes'), /clearEducatorCountState/,
   'admin authorization loss clears private saved-count state');
-assert.match(html, /styles\.css\?v=r196/, 'the Educators workspace styles use the frozen cache key');
-assert.match(html, /apt\.js\?v=r234/, 'the Educators workspace behavior uses the frozen cache key');
+assert.ok(Number((html.match(/styles\.css\?v=r(\d+)/) || [])[1]) >= 197,
+  'station styles include the current postcard controls');
+assert.ok(Number((html.match(/apt\.js\?v=r(\d+)/) || [])[1]) >= 242,
+  'the frontend cache key must include the current settings changes');
 
 console.log('Educators frontend smoke: ok');

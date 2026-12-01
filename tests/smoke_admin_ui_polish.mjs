@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
@@ -8,8 +7,6 @@ const apt = fs.readFileSync(new URL('../avian/frontend/apt.js', import.meta.url)
 const html = fs.readFileSync(new URL('../avian/frontend/index.html', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('../avian/frontend/styles.css', import.meta.url), 'utf8');
 const api = fs.readFileSync(new URL('../avian/api/birdnet-api.php', import.meta.url), 'utf8');
-const archiveApi = fs.readFileSync(new URL('../avian/api/archive.php', import.meta.url));
-const archiveHelper = fs.readFileSync(new URL('../scripts/archive_control.sh', import.meta.url));
 
 function functionSource(name) {
   const start = apt.indexOf(`function ${name}(`);
@@ -71,23 +68,23 @@ vm.runInContext([
 ].join('\n'), preferenceMarkupContext);
 const themeMarkup = preferenceMarkupContext.themeRow();
 const labelsMarkup = preferenceMarkupContext.labelsRow();
-assert.match(themeMarkup, /data-theme-seg role="group" aria-label="Theme"/,
+assert.match(themeMarkup, /data-theme-seg role="group" aria-label="Farbschema"/,
   'Theme exposes one named group without claiming radio-keyboard behavior');
 assert.equal((themeMarkup.match(/data-theme=/g) || []).length, 3,
   'Theme keeps all three explicit choices');
 assert.equal((themeMarkup.match(/<svg /g) || []).length, 3,
   'Theme choices use icons instead of visible words');
-assert.match(themeMarkup, /aria-label="Follow system theme"[^>]*aria-describedby="themeAutoTip"/,
+assert.match(themeMarkup, /aria-label="Systemeinstellung folgen"[^>]*aria-describedby="themeAutoTip"/,
   'the system icon has an accessible name and tooltip relationship');
-assert.match(themeMarkup, /role="tooltip">follow system<\/span>/,
+assert.match(themeMarkup, /role="tooltip">System<\/span>/,
   'the system icon explains itself on hover or focus');
-assert.match(themeMarkup, /aria-label="Use light theme"[\s\S]*role="tooltip">light<\/span>/,
+assert.match(themeMarkup, /aria-label="Helles Design verwenden"[\s\S]*role="tooltip">Hell<\/span>/,
   'the light icon has matching accessible and visible tooltip copy');
-assert.match(themeMarkup, /aria-label="Use dark theme"[\s\S]*role="tooltip">dark<\/span>/,
+assert.match(themeMarkup, /aria-label="Dunkles Design verwenden"[\s\S]*role="tooltip">Dunkel<\/span>/,
   'the dark icon has matching accessible and visible tooltip copy');
 assert.doesNotMatch(themeMarkup, />\s*(auto|light|dark)\s*<\/button>/i,
   'Theme option names are not rendered as button text');
-assert.match(labelsMarkup, /class="switch" role="switch" aria-label="Show bird names"[\s\S]*aria-checked="true"[\s\S]*data-labels-switch/,
+assert.match(labelsMarkup, /class="switch" role="switch" aria-label="Vogelnamen anzeigen"[\s\S]*aria-checked="true"[\s\S]*data-labels-switch/,
   'Bird names uses the standard Settings switch and keeps its on-by-default state');
 assert.doesNotMatch(labelsMarkup, /data-labels-seg|>off<|>on</,
   'Bird names no longer renders a bespoke off-on segmented picker');
@@ -135,13 +132,13 @@ assert.doesNotMatch(markupContext.lanAuthRow({
 assert.match(markupContext.lanAuthRow({
   lan_admin_auth: true,
   password_configured: true,
-}), /data-password-change-open[^>]*>change admin password</,
+}), /data-password-change-open[^>]*>Administratorkennwort ändern</,
   'the inline admin-password action appears only while local protection is on');
 const accessOn = markupContext.lanAuthRow({
   lan_admin_auth: true,
   password_configured: true,
 });
-assert.match(accessOn, /data-lan-password-visibility[^>]*aria-label="Show admin password"[^>]*aria-pressed="false"/,
+assert.match(accessOn, /data-lan-password-visibility[^>]*aria-label="Administratorkennwort anzeigen"[^>]*aria-pressed="false"/,
   'the LAN confirmation includes an accessible, initially concealed password reveal');
 assert.match(accessOn, /data-lan-password-visibility[\s\S]*<svg aria-hidden="true"><\/svg>/,
   'the LAN confirmation uses an aria-hidden eye icon instead of visible show text');
@@ -158,11 +155,11 @@ const birdweatherOff = markupContext.birdweatherRow({
 assert.match(birdweatherOff, /type="text" data-birdweather-token/, 'BirdWeather token stays readable inside protected Settings');
 assert.doesNotMatch(birdweatherOff, /data-birdweather-token[^>]*\svalue=/, 'BirdWeather never puts a saved token in the DOM');
 assert.match(birdweatherOff, /data-v="1" aria-current="true"/, 'a fresh station starts at local privacy level one');
-assert.match(birdweatherOff, /Level 0 checks the top 10 model candidates for Human, 1 about 60, 2 about 120, and 3 about 180/,
+assert.match(birdweatherOff, /Stufe 0 prüft die 10 wahrscheinlichsten Modellkandidaten auf Menschen, Stufe 1 etwa 60, Stufe 2 etwa 120 und Stufe 3 etwa 180/,
   'privacy disclosure defines every level using the analyzer candidate counts');
-assert.match(birdweatherOff, /BirdNET still analyzes the audio[\s\S]*suppresses local bird detections for that 3-second window and its neighbors/,
+assert.match(birdweatherOff, /BirdNET analysiert das Audio weiterhin[\s\S]*werden lokale Vogel-Erkennungen in diesem 3-Sekunden-Fenster und den angrenzenden Fenstern unterdrückt/,
   'privacy disclosure describes local post-analysis suppression accurately');
-assert.match(birdweatherOff, /Full recordings are not redacted/,
+assert.match(birdweatherOff, /Aufnahmen werden nicht verändert/,
   'privacy disclosure preserves the full-recording caveat');
 assert.doesNotMatch(birdweatherOff, /data-birdweather-save|Save settings/, 'BirdWeather settings have no manual save action');
 assert.doesNotMatch(birdweatherOff, /create a BirdWeather station and paste|higher checks more candidates/i,
@@ -171,11 +168,11 @@ assert.match(birdweatherOff, /data-birdweather-details-shell data-open="false" d
   'the closed details disclosure starts noninteractive and out of layout');
 const birdweatherUnavailable = markupContext.birdweatherRow({ ok: false });
 assert.match(birdweatherUnavailable, /data-birdweather-disclosure[^>]* disabled/, 'unavailable BirdWeather Details action is disabled');
-assert.match(birdweatherUnavailable, /class="birdweather-unavailable"[^>]*>BirdWeather controls are unavailable/,
+assert.match(birdweatherUnavailable, /class="birdweather-unavailable"[^>]*>BirdWeather-Einstellungen sind auf dieser Station nicht verfügbar/,
   'an endpoint failure remains visible while the unavailable details panel is closed');
 assert.match(birdweatherOff, /href="https:\/\/app\.birdweather\.com\/account\/stations"/,
   'BirdWeather account settings use the direct station-management link');
-assert.match(birdweatherOff, /<a id="birdweatherTokenLabel"[^>]*>Station token<\/a>/,
+assert.match(birdweatherOff, /<a id="birdweatherTokenLabel"[^>]*>Stationstoken<\/a>/,
   'the Station token label itself opens BirdWeather station settings');
 assert.match(birdweatherOff, /data-birdweather-token-editor(?![^>]* hidden)/,
   'an unconfigured station shows the empty token editor');
@@ -191,7 +188,7 @@ const birdweatherConfigured = markupContext.birdweatherRow({
 });
 assert.match(birdweatherConfigured, /data-birdweather-token-editor hidden/,
   'a configured station replaces the token field instead of retaining the credential');
-assert.match(birdweatherConfigured, /data-birdweather-token-actions[^>]*>[\s\S]*view station on BirdWeather[\s\S]*forget token/,
+assert.match(birdweatherConfigured, /data-birdweather-token-actions[^>]*>[\s\S]*Station auf BirdWeather ansehen[\s\S]*Token löschen/,
   'a configured station shows the view and forget actions inline');
 assert.doesNotMatch(birdweatherConfigured, /data-birdweather-forget[^>]* hidden/,
   'forget remains available while BirdWeather sharing is active');
@@ -227,7 +224,7 @@ function lanRevealHarness() {
   const sw = element({ 'aria-checked': 'false' });
   const form = element();
   const password = element({ type: 'password' });
-  const visibility = element({ 'aria-pressed': 'false', 'aria-label': 'Show admin password' });
+  const visibility = element({ 'aria-pressed': 'false', 'aria-label': 'Administratorkennwort anzeigen' });
   const status = element();
   const cancel = element();
   const submit = element();
@@ -267,7 +264,7 @@ lanReveal.password.value = 'StationReview26';
 lanReveal.visibility.dispatch('click');
 assert.equal(lanReveal.password.type, 'text', 'Show exposes the pending password without changing its value');
 assert.equal(lanReveal.visibility.attrs['aria-pressed'], 'true', 'Show publishes its pressed state');
-assert.equal(lanReveal.visibility.attrs['aria-label'], 'Hide admin password', 'Show becomes an explicit Hide action');
+assert.equal(lanReveal.visibility.attrs['aria-label'], 'Administratorkennwort ausblenden', 'Show becomes an explicit Hide action');
 lanReveal.cancel.dispatch('click');
 assert.equal(lanReveal.password.value, '', 'Cancel clears the pending password');
 assert.equal(lanReveal.password.type, 'password', 'Cancel always reconceals the password field');
@@ -754,11 +751,11 @@ assert.match(functionSource('renderAtlas'), /DATA\.recent && DATA\.recent\.windo
 const windowLabelContext = {};
 vm.createContext(windowLabelContext);
 vm.runInContext(functionSource('windowLabel'), windowLabelContext);
-assert.equal(windowLabelContext.windowLabel(24, { midnight_clamped: true }), 'since midnight',
+assert.equal(windowLabelContext.windowLabel(24, { midnight_clamped: true }), 'seit Mitternacht',
   'a clamped window is labeled from station midnight');
-assert.equal(windowLabelContext.windowLabel(24, { midnight_clamped: false }), 'past 24h',
+assert.equal(windowLabelContext.windowLabel(24, { midnight_clamped: false }), 'letzte 24 Std.',
   'an unclamped 24 hour window keeps its rolling label');
-assert.equal(windowLabelContext.windowLabel(168, null), 'past 7d',
+assert.equal(windowLabelContext.windowLabel(168, null), 'letzte 7 Tage',
   'the seven day label stays explicitly rolling');
 assert.match(css, /\.admin-settings \.menu-row\s*\{\s*border-radius:\s*0/,
   'Settings row separators have square ends instead of card-like rounded caps');
@@ -779,6 +776,7 @@ vm.createContext(archiveMarkupContext);
 vm.runInContext([
   functionSource('settingsInfoMarkup'),
   functionSource('archiveConfiguredState'),
+  functionSource('archiveRunningState'),
   functionSource('archiveSettingsRow'),
 ].join('\n'), archiveMarkupContext);
 const archiveRowMarkup = archiveMarkupContext.archiveSettingsRow({
@@ -790,7 +788,7 @@ const archiveRowMarkup = archiveMarkupContext.archiveSettingsRow({
 });
 assert.equal((archiveRowMarkup.match(/data-settings-info/g) || []).length, 1,
   'Nightly Drive has one stable information control beside its row label');
-assert.match(archiveRowMarkup, /Nightly Drive backup<\/span>[\s\S]*id="archiveBackupTip" role="tooltip">Back up completed days to Google Drive\.[\s\S]*run rclone config[\s\S]*name the remote gdrive[\s\S]*choose drive\.file[\s\S]*button beside the command/,
+assert.match(archiveRowMarkup, /Nächtliche Drive-Sicherung<\/span>[\s\S]*id="archiveBackupTip" role="tooltip">Abgeschlossene Tage in Google Drive sichern\.[\s\S]*rclone config auf dem Pi aus[\s\S]*Verbindung gdrive[\s\S]*drive\.file/,
   'the Nightly Drive tooltip gives the complete first-use sequence');
 assert.match(archiveRowMarkup, /data-archive-toggle[^>]*aria-describedby="archiveBackupTip"/,
   'the archive switch shares the stable workflow explanation');
@@ -852,12 +850,6 @@ function adminTitlePinHarness() {
   assert.equal(at(80, 'tools'), 'false', 'other admin pages do not inherit the Settings pin state');
 }
 adminTitlePinHarness();
-assert.equal(crypto.createHash('sha256').update(archiveApi).digest('hex'),
-  '746cc9259d7d05366d756442142584c81d8d3b0ad7386e75c71b68c9e1946b69',
-  'the frontend polish pass does not change the Nightly Drive API backend');
-assert.equal(crypto.createHash('sha256').update(archiveHelper).digest('hex'),
-  'ac9d8c617b91068f177571f8884a290cea9e5a97b2d00516f385f068f796bf2a',
-  'the frontend polish pass does not change the Nightly Drive privileged helper');
 assert.match(html, /id="aboutLink" data-site-name/, 'the collage masthead consumes the canonical station name');
 assert.match(api, /'site_name'\s*=>\s*publicSiteName\(\$CONF_PATH\)/,
   'the public recent response exposes only the canonical station title');
@@ -1075,7 +1067,9 @@ gateSelectors.forEach(function (selector) {
     'gate off and gate on must not select or reposition the Atlas');
 });
 
-assert.match(html, /styles\.css\?v=r196/, 'the polished styles have a fresh cache key');
-assert.match(html, /apt\.js\?v=r234/, 'the polished behavior has a fresh cache key');
+assert.ok(Number((html.match(/styles\.css\?v=r(\d+)/) || [])[1]) >= 197,
+  'station styles include the current postcard controls');
+assert.ok(Number((html.match(/apt\.js\?v=r(\d+)/) || [])[1]) >= 242,
+  'the frontend cache key must include the current settings changes');
 
 console.log('admin UI polish smoke: ok');

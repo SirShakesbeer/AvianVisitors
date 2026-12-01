@@ -15,6 +15,21 @@
   // Keep table and one-off art revisions separate from the library-wide
   // versions above. A corrected species should not evict every bird image.
   var TABLE_VERSION = 'r15';
+  var BUNDLE_ASSETS_MAX_BYTES = 32 * 1024 * 1024;
+  var BUNDLE_ASSETS_MAX_POSES = 10000;
+  var BUNDLE_SCIENTIFIC_SLUG_MAX = 163;
+  var INCLUDED_BUNDLE_ID = 'official-western-us-woodblock';
+  var INCLUDED_BUNDLE_VERSION = '1.0.0';
+  var INCLUDED_BUNDLE_REVISION = 'included-woodblock-v1';
+  var LEGACY_INCLUDED_CONTENT_REVISION = '0000000000000000000000000000000000000000000000000000000000000000';
+  var ACTIVE_BUNDLE = {
+    id: INCLUDED_BUNDLE_ID,
+    version: INCLUDED_BUNDLE_VERSION,
+    revision: INCLUDED_BUNDLE_REVISION,
+    contentRevision: LEGACY_INCLUDED_CONTENT_REVISION,
+    included: true,
+    name: 'Japanese Woodblock'
+  };
   var ART_REVISIONS = {
     'aphelocoma-woodhouseii': 'anatomy-1'
   };
@@ -416,6 +431,10 @@
   }
   function setEducatorDataLoading(loading) {
     educatorDataLoading = !!loading;
+    if (loading) {
+      var frameCollage = document.getElementById('collage');
+      if (frameCollage) frameCollage.removeAttribute('data-frame-token');
+    }
     document.body.classList.toggle('educator-data-loading', !!loading);
     var root = document.getElementById('views');
     if (root) {
@@ -453,8 +472,8 @@
     setEducatorDataLoading(true);
     var status = document.getElementById('educatorDataLoading');
     if (status) status.textContent = retrying
-      ? 'birds are temporarily unavailable; retrying...'
-      : 'birds are temporarily unavailable; try again shortly';
+      ? 'Vögel sind vorübergehend nicht verfügbar; erneuter Versuch läuft ...'
+      : 'Vögel sind vorübergehend nicht verfügbar; versuche es gleich erneut.';
   }
   function cancelEducatorScopeRetry() {
     if (educatorScopeRetry && educatorScopeRetry.timer) clearTimeout(educatorScopeRetry.timer);
@@ -507,7 +526,7 @@
     syncEducatorScopePill({ immediateTitle: true });
     setEducatorDataLoading(true);
     var status = document.getElementById('educatorDataLoading');
-    if (status) status.textContent = message || 'listening period unavailable';
+    if (status) status.textContent = message || 'Hörzeitraum nicht verfügbar';
   }
   function initializeEducatorScopeFromUrl() {
     var state = educatorScopeUrlState();
@@ -704,11 +723,11 @@
   }
   function educatorScopeTooLargeMessage(scopeId) {
     if (scopeId === AUTOMATIC_EDUCATOR_SCOPE_ID) {
-      return 'current listening period is too large; stop it and start a new period';
+      return 'Der aktuelle Hörzeitraum ist zu groß. Beende ihn und starte einen neuen Zeitraum.';
     }
     return educatorScopesAuthorized
-      ? 'saved view is too large; split it into a smaller folder'
-      : 'listening period unavailable';
+      ? 'Die gespeicherte Ansicht ist zu groß. Teile sie auf mehrere kleinere Ordner auf.'
+      : 'Hörzeitraum nicht verfügbar';
   }
   function automaticEducatorScopeTooLarge(error) {
     var raw = error && error.status === 413 && error.body && error.body.educator_scope;
@@ -893,7 +912,7 @@
       Object.keys(parsed).slice(0, 512).forEach(function (sci) {
         var name = sci.trim();
         var pose = +parsed[sci];
-        if (name && (pose === 1 || pose === 2)) preferences[name] = pose;
+        if (name && (Number.isInteger(pose) && pose >= 1 && pose <= 32)) preferences[name] = pose;
       });
     } catch (e) { }
     return preferences;
@@ -905,7 +924,7 @@
   function rememberPostcardPose(sci, pose) {
     var name = (sci || '').trim();
     pose = +pose;
-    if (!name || (pose !== 1 && pose !== 2)) return;
+    if (!name || (!Number.isInteger(pose) || pose < 1 || pose > 32)) return;
     postcardPosePreferences[name] = pose;
     writeLS(POSTCARD_POSE_STORAGE_KEY, JSON.stringify(postcardPosePreferences));
   }
@@ -1082,34 +1101,340 @@
   // rectangles touching - actual polygon-aware packing.
 
   var collage = document.getElementById('collage');
+  var collageRenderRevision = 0;
   // DIMS[slug]=[w,h] (aspect) and MASKS[slug]={w,h,bits} (1-bit silhouette)
-  // are built offline by scripts/build_masks.py and fetched from dims.json /
-  // masks.json at load. They live in their own files (one key per line) so a
-  // species-add is a clean diff and two contributors' additions don't collide,
-  // instead of rewriting one ~800KB line and conflicting on every merge.
+  // are built offline by scripts/build_masks.py. The active bundle endpoint
+  // returns both tables with the immutable identity that owns them, so geometry
+  // and cutout URLs always move together when the station changes bundles.
   var DIMS = {}, MASKS = {}, tablesReady = false;
   // Species drawn during this session. The atlas re-renders straight after a
   // generate and cutout.php sets a day of cache, so the fresh render needs its
   // own stamp to get past whatever the earlier 404 left behind.
   var justGenerated = {};
-  function loadTables(bust) {
-    // bust=true refetches past every cache - used after an on-Pi generate
-    // adds a species, so its mask becomes drawable without a reload.
+  var tableRequest = 0;
+  var tableLoadPromise = null;
+  var artworkRefreshRequest = 0;
+
+  function bundleRecord(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function bundleExactKeys(value, expected) {
+    if (!bundleRecord(value)) return false;
+    var actual = Object.keys(value).sort();
+    var wanted = expected.slice().sort();
+    return actual.length === wanted.length && actual.every(function (key, index) {
+      return key === wanted[index];
+    });
+  }
+
+  function bundleVersionValid(value) {
+    if (typeof value !== 'string' || value.length > 64 || /[\u0000-\u0020\u007f]/.test(value) ||
+      !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value)) return false;
+    var prerelease = value.split('+', 1)[0].split('-', 2)[1];
+    return !prerelease || prerelease.split('.').every(function (part) {
+      return !/^[0-9]+$/.test(part) || part === '0' || part.charAt(0) !== '0';
+    });
+  }
+
+  function bundleIdentity(value, requireCounts) {
+    var keys = ['id', 'version', 'revision', 'included', 'name'];
+    var selected = bundleRecord(value) && Object.prototype.hasOwnProperty.call(value, 'selection_revision');
+    if (selected) keys.push('selection_revision');
+    if (requireCounts) keys = keys.concat(['content_revision', 'species_count', 'pose_count']);
+    if (!bundleExactKeys(value, keys) || typeof value.id !== 'string' ||
+      value.id.length > 80 || /[\u0000-\u001f\u007f]/.test(value.id) ||
+      !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(value.id) ||
+      !bundleVersionValid(value.version) || typeof value.included !== 'boolean' ||
+      typeof value.name !== 'string' || !value.name || value.name.length > 160 ||
+      /[\u0000-\u001f\u007f]/.test(value.name)) return null;
+    if (selected && (value.included || typeof value.selection_revision !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(value.selection_revision))) return null;
+    if (value.included) {
+      if (value.id !== INCLUDED_BUNDLE_ID || value.version !== INCLUDED_BUNDLE_VERSION ||
+        value.revision !== INCLUDED_BUNDLE_REVISION || value.name !== 'Japanese Woodblock') return null;
+    } else if (typeof value.revision !== 'string' || value.revision.length !== 64 ||
+      !/^[0-9a-f]{64}$/.test(value.revision)) {
+      return null;
+    }
+    if (requireCounts && (typeof value.content_revision !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(value.content_revision) ||
+      (!value.included && value.content_revision !== (value.selection_revision || value.revision)) ||
+      !Number.isSafeInteger(value.species_count) || value.species_count < 1 ||
+      value.species_count > BUNDLE_ASSETS_MAX_POSES || !Number.isSafeInteger(value.pose_count) ||
+      value.pose_count < value.species_count || value.pose_count > BUNDLE_ASSETS_MAX_POSES)) return null;
+    return value;
+  }
+
+  function expectedBundleIdentity(value) {
+    if (!bundleRecord(value)) return null;
+    var identity = {
+      id: value.id,
+      version: value.version,
+      revision: value.revision,
+      included: value.included,
+      name: value.name
+    };
+    if (Object.prototype.hasOwnProperty.call(value, 'selection_revision')) identity.selection_revision = value.selection_revision;
+    return bundleIdentity(identity, false);
+  }
+
+  function sameBundleIdentity(left, right) {
+    return !!left && !!right && left.id === right.id && left.version === right.version &&
+      left.revision === right.revision && left.selection_revision === right.selection_revision &&
+      left.included === right.included && left.name === right.name;
+  }
+
+  function boundedResponseText(response, maxBytes) {
+    var rawLength = response.headers && response.headers.get
+      ? response.headers.get('Content-Length') : null;
+    if (rawLength !== null && (!/^[0-9]+$/.test(rawLength) || +rawLength > maxBytes)) {
+      return Promise.reject(new Error('bundle assets response is too large'));
+    }
+    if (response.body && typeof response.body.getReader === 'function' && typeof TextDecoder === 'function') {
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder('utf-8', { fatal: true });
+      var total = 0;
+      var text = '';
+      function read() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) return text + decoder.decode();
+          if (!chunk.value || !Number.isSafeInteger(chunk.value.byteLength)) {
+            throw new Error('bundle assets response is invalid');
+          }
+          total += chunk.value.byteLength;
+          if (total > maxBytes) {
+            try {
+              var cancelled = reader.cancel();
+              if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(function () { });
+            } catch (_) { }
+            throw new Error('bundle assets response is too large');
+          }
+          text += decoder.decode(chunk.value, { stream: true });
+          return read();
+        });
+      }
+      return read();
+    }
+    if (typeof response.arrayBuffer !== 'function' || typeof TextDecoder !== 'function') {
+      return Promise.reject(new Error('bundle assets response cannot be read safely'));
+    }
+    return response.arrayBuffer().then(function (buffer) {
+      if (!buffer || buffer.byteLength > maxBytes) throw new Error('bundle assets response is too large');
+      return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    });
+  }
+
+  function boundedResponseJson(response, maxBytes) {
+    return boundedResponseText(response, maxBytes).then(function (raw) {
+      try { return JSON.parse(raw); }
+      catch (_) { throw new Error('bundle assets response is invalid'); }
+    });
+  }
+
+  function validBundleTables(dims, masks, active) {
+    if (!bundleRecord(dims) || !bundleRecord(masks)) return false;
+    var dimKeys = Object.keys(dims).sort();
+    var maskKeys = Object.keys(masks).sort();
+    if (dimKeys.length !== active.pose_count || dimKeys.length !== maskKeys.length ||
+      dimKeys.some(function (key, index) { return key !== maskKeys[index]; })) return false;
+    var species = Object.create(null);
+    for (var i = 0; i < dimKeys.length; i++) {
+      var key = dimKeys[i];
+      var base = key.replace(/-(?:[2-9]|[12][0-9]|3[0-2])$/, '');
+      var dim = dims[key];
+      var mask = masks[key];
+      if (base.length > BUNDLE_SCIENTIFIC_SLUG_MAX || /[\u0000-\u001f\u007f]/.test(base) ||
+        !/^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(base) || !Array.isArray(dim) || dim.length !== 2 ||
+        !Number.isSafeInteger(dim[0]) || !Number.isSafeInteger(dim[1]) ||
+        dim[0] < 1 || dim[0] > 560 || dim[1] < 1 || dim[1] > 560 ||
+        !bundleExactKeys(mask, ['w', 'h', 'bits']) || !Number.isSafeInteger(mask.w) ||
+        !Number.isSafeInteger(mask.h) || mask.w < 1 || mask.w > 93 || mask.h < 1 || mask.h > 93 ||
+        typeof mask.bits !== 'string' || !mask.bits || mask.bits.length > 2048 ||
+        /[\u0000-\u0020\u007f]/.test(mask.bits) ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(mask.bits)) return false;
+      var decoded;
+      try { decoded = atob(mask.bits); } catch (_) { return false; }
+      if (decoded.length !== Math.ceil(mask.w * mask.h / 8)) return false;
+      var nonzero = false;
+      for (var bit = 0; bit < decoded.length; bit++) {
+        if (decoded.charCodeAt(bit) !== 0) { nonzero = true; break; }
+      }
+      if (!nonzero) return false;
+      species[base] = true;
+    }
+    return Object.keys(species).length === active.species_count;
+  }
+
+  function validateBundleAssets(value, expected) {
+    if (!bundleExactKeys(value, ['ok', 'active', 'dims', 'masks']) || value.ok !== true) {
+      throw new Error('bundle assets response is invalid');
+    }
+    var active = bundleIdentity(value.active, true);
+    if (!active || !validBundleTables(value.dims, value.masks, active)) {
+      throw new Error('bundle assets response is invalid');
+    }
+    if (expected && !sameBundleIdentity(active, expected)) {
+      throw new Error('bundle assets do not match the selected bundle');
+    }
+    return value;
+  }
+
+  function legacyIncludedTables(bust, expected) {
+    if (expected && !expected.included) {
+      return Promise.reject(new Error('bundle assets endpoint is required for downloaded bundles'));
+    }
     var q = '?v=' + TABLE_VERSION + (bust ? '&t=' + Date.now() : '');
     return Promise.all([
-      fetch('./dims.json' + q).then(function (r) { return r.json(); }),
-      fetch('./masks.json' + q).then(function (r) { return r.json(); })
-    ]).then(function (loaded) {
-      DIMS = loaded[0];
-      MASKS = loaded[1];
+      fetch('./dims.json' + q, { method: 'GET', credentials: 'same-origin', cache: bust ? 'no-store' : 'default' })
+        .then(function (response) {
+          if (!response.ok) throw new Error('included dimensions are unavailable');
+          return boundedResponseJson(response, 8 * 1024 * 1024);
+        }),
+      fetch('./masks.json' + q, { method: 'GET', credentials: 'same-origin', cache: bust ? 'no-store' : 'default' })
+        .then(function (response) {
+          if (!response.ok) throw new Error('included masks are unavailable');
+          return boundedResponseJson(response, 8 * 1024 * 1024);
+        })
+    ]).then(function (tables) {
+      var species = Object.create(null);
+      Object.keys(tables[0]).forEach(function (key) {
+        species[/-2$/.test(key) ? key.slice(0, -2) : key] = true;
+      });
+      return validateBundleAssets({
+        ok: true,
+        active: {
+          id: INCLUDED_BUNDLE_ID,
+          version: INCLUDED_BUNDLE_VERSION,
+          revision: INCLUDED_BUNDLE_REVISION,
+          content_revision: LEGACY_INCLUDED_CONTENT_REVISION,
+          included: true,
+          name: 'Japanese Woodblock',
+          species_count: Object.keys(species).length,
+          pose_count: Object.keys(tables[0]).length
+        },
+        dims: tables[0],
+        masks: tables[1]
+      }, expected);
+    });
+  }
+
+  var tableStartupRetryTimer = null;
+  var tableStartupRetryStep = 0;
+  var TABLE_STARTUP_RETRY_DELAYS = [250, 750, 1500, 3000, 5000, 10000, 30000];
+
+  function stopTableStartupRetry() {
+    if (tableStartupRetryTimer !== null) {
+      clearTimeout(tableStartupRetryTimer);
+      tableStartupRetryTimer = null;
+    }
+    tableStartupRetryStep = 0;
+  }
+
+  function scheduleTableStartupRetry(immediate) {
+    if (tablesReady || tableStartupRetryTimer !== null) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    var delay = immediate ? 0 : TABLE_STARTUP_RETRY_DELAYS[
+      Math.min(tableStartupRetryStep++, TABLE_STARTUP_RETRY_DELAYS.length - 1)
+    ];
+    tableStartupRetryTimer = setTimeout(function () {
+      tableStartupRetryTimer = null;
+      if (tablesReady) return;
+      // A Settings selection may have started since this retry was queued.
+      // Let that exact-identity load settle before attempting an unscoped
+      // startup recovery so the retry cannot race it for ownership.
+      var observedLoad = tableLoadPromise;
+      return Promise.resolve(observedLoad).then(function () {
+        if (tablesReady) return true;
+        if (tableLoadPromise !== observedLoad) {
+          scheduleTableStartupRetry(false);
+          return false;
+        }
+        return loadTablesAtStartup();
+      });
+    }, delay);
+  }
+
+  function loadTablesAtStartup() {
+    return loadTables().then(function (loaded) {
+      if (loaded) stopTableStartupRetry();
+      else scheduleTableStartupRetry(false);
+      return loaded;
+    });
+  }
+
+  function loadTables(bust, expectedActive) {
+    // bust=true refetches past every cache after included-bundle generation or
+    // after the bundle manager atomically activates a new immutable revision.
+    var request = ++tableRequest;
+    var expected = expectedActive === undefined ? null : expectedBundleIdentity(expectedActive);
+    if (expectedActive !== undefined && !expected) {
+      return Promise.reject(new Error('selected bundle identity is invalid'));
+    }
+    var q = '?v=' + TABLE_VERSION + (bust ? '&t=' + Date.now() : '');
+    var load = fetch('./avian/api/bundle-assets.php' + q, {
+      method: 'GET', credentials: 'same-origin', cache: bust ? 'no-store' : 'default'
+    }).then(function (response) {
+      if (response.status === 404) {
+        var absent = new Error('bundle assets endpoint is unavailable');
+        absent.bundleStatus = 404;
+        throw absent;
+      }
+      if (!response.ok) throw new Error('active bundle assets are unavailable');
+      var contentType = response.headers && response.headers.get
+        ? response.headers.get('Content-Type') : '';
+      if (!/^application\/json(?:\s*;|$)/i.test(contentType || '')) {
+        throw new Error('bundle assets response is invalid');
+      }
+      return boundedResponseJson(response, BUNDLE_ASSETS_MAX_BYTES)
+        .then(function (value) { return validateBundleAssets(value, expected); });
+    }).catch(function (error) {
+      // A 404 is the one staged-update case where an older station can have
+      // this frontend before bundle-assets.php is linked. Only the included
+      // bundle may use its historical same-origin tables; every other failure
+      // stays closed so external geometry and artwork can never be mixed.
+      if (error && error.bundleStatus === 404 && (!expected || expected.included)) {
+        return legacyIncludedTables(bust, expected);
+      }
+      throw error;
+    });
+    var result = load.then(function (loaded) {
+      if (request !== tableRequest) {
+        // A later request owns the commit. If it is loading the same exact
+        // immutable identity, wait for it rather than reporting a false
+        // failure to the Settings selection that this request belongs to.
+        var newer = tableLoadPromise;
+        if (!expected || !newer || newer === result) return false;
+        return newer.then(function () {
+          return tablesReady && sameBundleIdentity(ACTIVE_BUNDLE, expected);
+        });
+      }
+      ACTIVE_BUNDLE = {
+        id: loaded.active.id,
+        version: loaded.active.version,
+        revision: loaded.active.revision,
+        contentRevision: loaded.active.content_revision,
+        included: loaded.active.included,
+        name: loaded.active.name
+      };
+      if (loaded.active.selection_revision) ACTIVE_BUNDLE.selection_revision = loaded.active.selection_revision;
+      DIMS = loaded.dims;
+      MASKS = loaded.masks;
       maskCache = {};
+      if (typeof POSTCARD_POSE_CACHE !== 'undefined') POSTCARD_POSE_CACHE = Object.create(null);
       tablesReady = true;
+      stopTableStartupRetry();
       // renderCollage defers its first pack until the silhouettes exist (see
       // the tablesReady gate); render now that they are here. The atlas needs
       // the same nudge: which cards want a draw button is a question only
       // DIMS can answer, and it may have rendered before this landed.
       try { renderCollageFromData(); } catch (e) { }
       try { if (DATA.lifelist) renderAtlas(false); } catch (e) { }
+      try {
+        if (activePostcardSci && postcardModal && postcardModal.getAttribute('aria-hidden') !== 'true') {
+          populatePostcard(activePostcardSci, activePostcardEducatorScope);
+        }
+      } catch (e) { }
       return true;
     }).catch(function (e) {
       // Leave tablesReady false so renderCollage keeps waiting rather than
@@ -1117,8 +1442,48 @@
       if (window.console) console.error('collage: dims/masks failed to load', e);
       return false;
     });
+    tableLoadPromise = result;
+    return result;
   }
-  loadTables();
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        if (tableStartupRetryTimer !== null) {
+          clearTimeout(tableStartupRetryTimer);
+          tableStartupRetryTimer = null;
+        }
+      } else if (!tablesReady) {
+        scheduleTableStartupRetry(true);
+      }
+    });
+  }
+  loadTablesAtStartup();
+
+  function refreshBundleArtwork(expectedActive) {
+    var expected = expectedBundleIdentity(expectedActive);
+    if (!expected) return Promise.resolve(false);
+    var refreshRequest = ++artworkRefreshRequest;
+    var delays = [90, 180];
+    function attempt(index) {
+      return loadTables(true, expected).then(function (loaded) {
+        if (loaded || (tablesReady && sameBundleIdentity(ACTIVE_BUNDLE, expected))) return true;
+        if (refreshRequest !== artworkRefreshRequest || index >= delays.length) return false;
+        return new Promise(function (resolve) {
+          setTimeout(resolve, delays[index]);
+        }).then(function () { return attempt(index + 1); });
+      });
+    }
+    return attempt(0);
+  }
+
+  function activeArtRevision(sci, fallback) {
+    // Downloaded bundles are immutable, so their revision is the complete
+    // cache key. Included art can be generated or corrected in place and
+    // keeps its existing narrow per-species/version suffix.
+    return ACTIVE_BUNDLE.included
+      ? ACTIVE_BUNDLE.revision + '-' + ACTIVE_BUNDLE.contentRevision + '-' + artRevision(sci, fallback)
+      : ACTIVE_BUNDLE.contentRevision;
+  }
 
   function defaultCutoutSrc(sci, pose, version, commonName) {
     var base = './avian/api/cutout.php?sci=' + encodeURIComponent(sci);
@@ -1128,7 +1493,15 @@
     var com = commonName || (sp ? (sp.com || '') : '');
     if (com) base += '&com=' + encodeURIComponent(com);
     if (+pose > 1) base += '&pose=' + (+pose);
-    return base + '&v=' + artRevision(sci, version || SKETCH_VERSION);
+    var legacyIncluded = ACTIVE_BUNDLE.included &&
+      ACTIVE_BUNDLE.contentRevision === LEGACY_INCLUDED_CONTENT_REVISION;
+    if (!legacyIncluded) base += '&bundle=' + encodeURIComponent(ACTIVE_BUNDLE.revision);
+    base += '&v=' + encodeURIComponent(activeArtRevision(sci, version || SKETCH_VERSION));
+    if ((ACTIVE_BUNDLE.included && !legacyIncluded) || ACTIVE_BUNDLE.selection_revision) {
+      base += '&content=' + encodeURIComponent(ACTIVE_BUNDLE.contentRevision);
+    }
+    if (ACTIVE_BUNDLE.included && justGenerated[sci]) base += '&t=' + justGenerated[sci];
+    return base;
   }
 
   function collageImageSrc(sci, pose, commonName) {
@@ -2737,7 +3110,20 @@
     return placed;
   }
 
+  function finishFrameRender(items, count) {
+    if (!DATA || !DATA.recent || DATA.recent.species !== items || !DATA.recent.frame_capture_id) return;
+    collage.setAttribute('data-frame-count', count);
+    collage.setAttribute('data-frame-token', DATA.recent.frame_capture_id);
+  }
+
   function renderCollage(items, animate) {
+    collage.removeAttribute('data-frame-token');
+    collage.setAttribute('data-frame-revision', ++collageRenderRevision);
+    // Reuse loaded or pending images; retry failed loads on the next render.
+    var reusableImgs = {};
+    (collage.querySelectorAll ? collage.querySelectorAll('.gtile > img') : []).forEach(function (el) {
+      if (!el.complete || el.naturalWidth > 0) reusableImgs[el.getAttribute('src')] = el;
+    });
     collage.innerHTML = '';
     // Drop the previous render's hit-test tiles up front so a click or hover on
     // the empty-nest state (or a collage that hasn't laid out yet) resolves to
@@ -2762,15 +3148,17 @@
         clearTimeout(collageEntranceT);
         collageEntranceT = setTimeout(function () { enest.classList.remove('entering'); }, 900);
       }
+      finishFrameRender(items, 0);
       return;
     }
-    // Silhouettes (DIMS/MASKS) load async from dims.json/masks.json; until
-    // they arrive we cannot pack. Defer and retry, like the !W/!H case below.
-    // (The empty-nest path above needs no silhouettes and already returned.)
-    if (!tablesReady) { setTimeout(function () { renderCollage(items, animate); }, 80); return; }
-    if (labelsOn() && !labelFontReady) { setTimeout(function () { renderCollage(items, animate); }, 60); return; }
+    // Silhouettes (DIMS/MASKS) load asynchronously for the active bundle. The
+    // startup loader retries with a capped backoff and renders the latest data
+    // after success, so do not spin a 12.5 Hz render loop while an updater owns
+    // the generation lock. (The empty-nest path above needs no silhouettes.)
+    if (!tablesReady) return;
+    if (labelsOn() && !labelFontReady) { setTimeout(function () { renderCollageFromData(animate); }, 60); return; }
     var W = collage.clientWidth, H = collage.clientHeight;
-    if (!W || !H) { setTimeout(function () { renderCollage(items, animate); }, 80); return; }
+    if (!W || !H) { setTimeout(function () { renderCollageFromData(animate); }, 80); return; }
 
     // Tuning depends on bird count - same viewport, very different
     // pack densities for 6 vs 48 birds.
@@ -2924,15 +3312,21 @@
       btn.style.top = r.y + 'px';
       btn.style.width = r.fullW + 'px';
       btn.style.height = r.fullH + 'px';
-      btn.innerHTML = '<img loading="lazy" decoding="async" src="' + img +
-        '" data-fallback-src="' + defaultCutoutSrc(s.sci, r.pose, IMG_VERSION, s.com) +
-        '" alt="' + s.com + '">';
-      var birdImage = btn.querySelector('img');
-      if (birdImage) birdImage.addEventListener('error', function () {
-        var fallback = birdImage.getAttribute('data-fallback-src');
-        if (!fallback || birdImage.src.indexOf('/avian/api/cutout.php') !== -1) return;
-        birdImage.src = fallback;
+      btn.innerHTML = '<img loading="lazy" decoding="async" src="' + img
+        + '" data-fallback-src="' + escHtml(defaultCutoutSrc(s.sci, r.pose, IMG_VERSION, s.com))
+        + '" alt="' + escHtml(s.com) + '">';
+      var freshImg = btn.firstChild;
+      freshImg.addEventListener('error', function () {
+        var fallback = freshImg.getAttribute('data-fallback-src');
+        if (!fallback || freshImg.src.indexOf('/avian/api/cutout.php') !== -1) return;
+        freshImg.src = fallback;
       }, { once: true });
+      var keptImg = freshImg && reusableImgs[freshImg.getAttribute('src')];
+      if (keptImg && keptImg.complete && keptImg.naturalWidth > 0) {
+        delete reusableImgs[freshImg.getAttribute('src')];
+        keptImg.alt = freshImg.alt;
+        btn.replaceChild(keptImg, freshImg);
+      }
       if (r.labelRows) {
         addLabelInk();
         // One baseline per line of the name, each riding the line the planner
@@ -2986,6 +3380,7 @@
     // (first load, window change, view switch) - never on the silent 30s
     // poll or a resize, which render without the animate flag.
     if (animate) playCollageEntrance();
+    if (placed.length && collagePlaced.length === placed.length) finishFrameRender(items, placed.length);
   }
 
   // Staggered centre-out entrance: each tile fades + scales in, delayed by
@@ -3199,8 +3594,8 @@
   // changes, refreshRecent() refetches and re-renders. Empty state shows
   // the shared "no detections heard in this window" message.
   function renderCollageFromData(animate) {
-    var items = (DATA.recent && DATA.recent.species) || [];
-    renderCollage(items, animate);
+    if (!DATA.recent || !Array.isArray(DATA.recent.species)) return;
+    renderCollage(DATA.recent.species, animate);
   }
   var rTimer;
   window.addEventListener('resize', function () {
@@ -3497,7 +3892,7 @@
     if (firstSeenCap) firstSeenCap.textContent = scopedLabel
       ? 'erste Erkennungen in ' + scopedLabel
       : past
-      ? 'life list as of ' + shortStatsDate(stats.date)
+      ? 'Lebensliste zum ' + shortStatsDate(stats.date)
       : 'neueste Einträge in der Lebensliste';
     document.getElementById('statsByPeriod').innerHTML = scopedLabel
       ? liRow('RUFE', 'Erkennungen', fmtN(all_det))
@@ -3703,22 +4098,22 @@
     var cap = document.getElementById('statsRhythmCap');
     if (title && cap) {
       if (educatorScopeId()) {
-        title.textContent = 'Listening Rhythm';
-        cap.textContent = 'detections within ' + educatorScopeLabel(effectiveEducatorScope);
+        title.textContent = 'Hörrhythmus';
+        cap.textContent = 'Erkennungen in ' + educatorScopeLabel(effectiveEducatorScope);
       } else if (r && r.mode === 'week') {
-        title.textContent = "Week's Rhythm";
-        cap.textContent = 'average day in this 7-day window, over the previous 7 days';
+        title.textContent = 'Wochenrhythmus';
+        cap.textContent = 'Durchschnitt dieses 7-Tage-Zeitraums im Vergleich zu den vorherigen 7 Tagen';
       } else if (currentHours <= 1) {
-        title.textContent = "Hour's Rhythm";
-        cap.textContent = 'detections through the selected hour, over the prior week\'s average';
+        title.textContent = 'Stundenrhythmus';
+        cap.textContent = 'Erkennungen bis zur ausgewählten Stunde im Vergleich zum Durchschnitt der Vorwoche';
       } else if (!hourlyDate && DATA.stats && DATA.stats.is_today && currentHours < 1000000) {
         title.textContent = 'Tagesrhythmus';
         cap.textContent = currentHours <= 12
-          ? 'detections through the current 12-hour window, over last week\'s average'
-          : 'detections through the day, over last week\'s average';
+          ? 'Erkennungen im aktuellen 12-Stunden-Zeitraum im Vergleich zum Durchschnitt der Vorwoche'
+          : 'Erkennungen im Tagesverlauf im Vergleich zum Durchschnitt der Vorwoche';
       } else {
-        title.textContent = "Day's Rhythm";
-        cap.textContent = 'detections on the selected date, over the prior week\'s average';
+        title.textContent = 'Tagesrhythmus';
+        cap.textContent = 'Erkennungen am ausgewählten Tag im Vergleich zum Durchschnitt der Vorwoche';
       }
     }
     if (!r || (!(r.today || []).length && !(r.avg || []).length)) {
@@ -3847,7 +4242,7 @@
     }
     var date = statsDateOnScreen();
     var today = stationToday();
-    label.textContent = date === today && !hourlyDate ? 'today' : shortStatsDate(date);
+    label.textContent = date === today && !hourlyDate ? 'heute' : shortStatsDate(date);
     label.setAttribute('aria-label', 'Statistikdatum auswählen, ' + (date === today ? 'heute' : shortStatsDate(date)));
     next.disabled = !hourlyDate || date >= today;
   }
@@ -3989,7 +4384,7 @@
     }
     var total = rowsArr.length;
     var hourCount = rng.to - rng.from + 1;
-    var html = '<table class="heatmap-table' + (hourCount > 8 ? ' heatmap-compressed' : '') + '"><thead><tr><th class="heatmap-corner" aria-label="species"></th>';
+    var html = '<table class="heatmap-table' + (hourCount > 8 ? ' heatmap-compressed' : '') + '"><thead><tr><th class="heatmap-corner" aria-label="Arten"></th>';
     for (var hh = rng.from; hh <= rng.to; hh++) {
       var majorHour = hourCount <= 12 || hh % 3 === 0 || hh === rng.to;
       html += '<th class="heatmap-hour' + (majorHour ? ' heatmap-hour-major' : '') + '">' + pad(hh) + '</th>';
@@ -4025,7 +4420,7 @@
       // bottom edge travels. The nested flex chain resists height:auto, so set
       // the height that fits outright, from the row count.
       note.hidden = false;
-      note.textContent = 'Show less';
+      note.textContent = 'Weniger anzeigen';
       wrap.removeAttribute('data-more');
       if (chart) {
         chart.classList.add('rh-grow');
@@ -4068,7 +4463,7 @@
       body.deleteRow(body.rows.length - 1);
     }
     note.hidden = false;
-    note.textContent = 'Show more';
+    note.textContent = 'Mehr anzeigen';
     // Fade the last visible row into paper so the cut edge reads as "more
     // below" rather than a hard stop; the styles.css mask keys off this.
     wrap.setAttribute('data-more', '1');
@@ -5398,9 +5793,7 @@
       var win = winBySci[s.sci] || 0;
       var firstMs = Date.parse((s.first_seen || '').replace(' ', 'T'));
       var isLifer = !isAllWindow && !isNaN(firstMs) && firstMs >= windowStartMs;
-      var sketchSrc = './avian/api/cutout.php?sci=' + encodeURIComponent(s.sci) +
-        (s.com ? '&com=' + encodeURIComponent(s.com) : '') +
-        '&v=' + artRevision(s.sci, SKETCH_VERSION);
+      var sketchSrc = defaultCutoutSrc(s.sci, 1, SKETCH_VERSION, s.com);
       var detectionId = renderedScopeId
         ? educatorDetectionId(recentBySci[s.sci] && recentBySci[s.sci].detection_id)
         : null;
@@ -5415,12 +5808,11 @@
         + '<div><span class="n">' + fmtNK(total) + '</span><span class="lbl-inline">insgesamt</span></div>';
       // Heard but never drawn: issue the bird's real family stamp with the
       // egg nest occupying its artwork plate. Waiting on tablesReady keeps
-      // a card from flashing the placeholder before dims.json lands.
+      // a card from flashing the placeholder before active geometry lands.
       var needsArt = tablesReady && !DIMS[slugify(s.sci)];
-      var fresh = justGenerated[s.sci] ? '&t=' + justGenerated[s.sci] : '';
       if (classic) {
         var common = s.com || s.sci;
-        var imageSrc = needsArt ? './nest-eggs.webp' : sketchSrc + fresh;
+        var imageSrc = needsArt ? './nest-eggs.webp' : sketchSrc;
         var birdWiki = wikiUrl(s.sci);
         var birdEbird = ebirdUrl(s.sci);
         return ''
@@ -5432,7 +5824,7 @@
           + ' data-edu-state-revision="' + (renderedStateRevision === null ? '' : renderedStateRevision) + '"'
           + ' data-acc="' + (accession[s.sci] || 0) + '"'
           + ' data-fresh="' + (isLifer ? '1' : '0') + '" data-win="' + win + '" data-total="' + total + '">'
-          + (isLifer ? '<span class="lifer-badge" title="new to the life list in this window">lifer</span>' : '')
+          + (isLifer ? '<span class="lifer-badge" title="Neu in der Lebensliste für diesen Zeitraum">neu</span>' : '')
           + '<div class="stat">' + statRows + '</div>'
           + '<div class="img-wrap">'
           + '<img loading="lazy" decoding="async" src="' + escHtml(imageSrc) + '" alt="' + escHtml(common) + '">'
@@ -5458,13 +5850,12 @@
       };
       var renderKey = [s.sci, s.com || '', accession[s.sci] || 0, total,
         renderedScopeId, renderedScopeRevision, renderedStateKey, renderedStateRevision,
-        detectionId || '', needsArt ? 'todo' : 'stamp', fresh,
-        artRevision(s.sci, SKETCH_VERSION)].join('|');
+        detectionId || '', needsArt ? 'todo' : 'stamp', sketchSrc].join('|');
       // Keep the Atlas issue itself as one clean click target. Generation lives
       // in the postcard's pose-control slot, where its cost and resulting state
       // change have enough context; no badge competes with the family artwork.
       var inner = window.STAMPS
-        ? window.STAMPS.markup(bird, needsArt ? './nest-eggs.webp' : sketchSrc + fresh)
+        ? window.STAMPS.markup(bird, needsArt ? './nest-eggs.webp' : sketchSrc)
         : '';
       return ''
         + '<article class="bird-card stamp-card' + (needsArt ? ' needs-art' : '') + '"'
@@ -5658,12 +6049,22 @@
     function tolerate(fetching) {
       return transactional ? fetching : fetching.catch(function () { return null; });
     }
+    var recent = scopedFetchJson('recent', { hours: forHours }, request).then(function (data) {
+      if (!data || !Array.isArray(data.species)) throw new Error('invalid recent detections');
+      if (!window.__avianFrameCapture && !transactional && request.generation === educatorScopeGeneration
+        && !educatorScopeId() && forHours === currentHours) {
+        DATA.recent = data;
+        if (typeof data.site_name === 'string') applySiteName(data.site_name);
+        renderCollageFromData(animate);
+      }
+      return data;
+    });
     return Promise.all([
       liveStats ? tolerate(scopedFetchJson('stats', {}, request)) : Promise.resolve(null),
       tolerate(scopedFetchJson('lifelist', {}, request)),
       tolerate(scopedFetchJson('timeseries', { days: 30 }, request)),
       liveStats ? tolerate(scopedFetchJson('firstseen', { limit: 10 }, request)) : Promise.resolve(null),
-      tolerate(scopedFetchJson('recent', { hours: forHours }, request)),
+      tolerate(recent),
       liveStats ? tolerate(scopedFetchJson('rhythm', { hours: forHours }, request)) : Promise.resolve(null),
       liveStats ? tolerate(scopedFetchJson('hourly', {}, request)) : Promise.resolve(null),
       calendarNeeded ? tolerate(scopedFetchJson('calendar', {}, request)) : Promise.resolve(null),
@@ -5743,14 +6144,14 @@
   var educatorScopeProbeSnapshot = null;
   var educatorScopeProbeFastUntil = 0;
   function educatorScopeNeedsRealtimePolling() {
-    if (educatorScopeBlocked) return false;
+    if (window.__avianFrameCapture || educatorScopeBlocked) return false;
     if (!effectiveEducatorScope) return true;
     if (effectiveEducatorScope.automatic) return true;
     return effectiveEducatorScope.status === 'running';
   }
   function educatorScopeNeedsProbe() {
     var scopeId = educatorRequestScopeId();
-    return !educatorScopeBlocked && !!effectiveEducatorScope
+    return !window.__avianFrameCapture && !educatorScopeBlocked && !!effectiveEducatorScope
       && !effectiveEducatorScope.automatic && validEducatorId(scopeId)
       && !educatorScopeNeedsRealtimePolling();
   }
@@ -5912,7 +6313,8 @@
   }
   function runPeriodicRefresh(force) {
     force = !!force;
-    if (document.hidden || (!force && !educatorScopeNeedsRealtimePolling())) {
+    // A frame capture keeps one snapshot, even when capture takes over 30 seconds.
+    if (window.__avianFrameCapture || document.hidden || (!force && !educatorScopeNeedsRealtimePolling())) {
       return Promise.resolve(false);
     }
     if (periodicRefreshInFlight) {
@@ -6312,7 +6714,21 @@
     return '';
   }
 
-  function showAdminLocked(message, recovery, revealDrawer) {
+  function setAdminLockHint(message, recovery, installationRecovery) {
+    if (installationRecovery) {
+      lockHint.textContent = 'Die Admin-Installation ist unvollständig oder unsicher. Führe per SSH die geprüfte Einrichtung aus: ';
+      var link = document.createElement('a');
+      link.href = 'https://github.com/Twarner491/AvianVisitors#updating-an-existing-station';
+      link.textContent = 'Anleitung zur Wiederherstellung der Installation';
+      lockHint.appendChild(link);
+      return;
+    }
+    lockHint.textContent = recovery
+      ? 'Administratorkennwort fehlt oder ist ungültig. Führe per SSH sudo /usr/local/sbin/avian-admin-control password-reset aus.'
+      : (typeof message === 'string' ? message : 'Deine Admin-Sitzung ist abgelaufen. Entsperre sie, um fortzufahren.');
+  }
+
+  function showAdminLocked(message, recovery, revealDrawer, installationRecovery) {
     var wasAdminOn = document.body.classList.contains('admin-on');
     var previousAdminSect = adminSect;
     var focusBeforeLock = document.activeElement;
@@ -6358,6 +6774,7 @@
     resetEducatorCaptureArchive();
     lockVisibleGenerateForAuth();
     adminAccessState = 'locked';
+    document.body.classList.remove('av-corrections-enabled');
     adminUnlockProbeGeneration += 1;
     adminAuthGeneration += 1;
     adminViewGeneration += 1;
@@ -6391,9 +6808,7 @@
     }
     locked.style.display = '';
     if (wasAdminOn) queueVisibleAtlasPack();
-    lockHint.textContent = recovery
-      ? 'Admin password is missing or invalid. Over SSH, run sudo /usr/local/sbin/avian-admin-control password-reset.'
-      : (typeof message === 'string' ? message : 'Your admin session expired. Unlock to continue.');
+    setAdminLockHint(message, recovery, installationRecovery);
     lockHint.classList.toggle('lock-err', !!lockHint.textContent);
     if (sharedPublicFocus && scopeReturnBeforeLock && !scopeReturnBeforeLock.hidden) focusEl(scopeReturnBeforeLock);
     else restoreFocusAfterAdminLock(focusNeedsPublicHome, revealDrawer);
@@ -6546,7 +6961,7 @@
           || requestViewGeneration !== adminViewGeneration) {
           return cancelledAdminRequest('stale admin error response');
         }
-        showAdminLocked('Your admin session expired. Unlock to continue.', !!body.recovery);
+        showAdminLocked('Your admin session expired. Unlock to continue.', !!body.recovery, false, !!body.installation_recovery);
         signalAdminLock('Admin session expired. Unlock to continue.');
         tryAutoUnlock();
         return cancelledAdminRequest('admin session expired');
@@ -6623,7 +7038,7 @@
           return;
         }
         var message = 'Admin controls locked after 30 minutes of inactivity.';
-        showAdminLocked(message, !!result.recovery);
+        showAdminLocked(message, !!result.recovery, false, !!result.installation_recovery);
         signalAdminLock(message);
       }).catch(function () {
         if (idleAuthGeneration !== adminAuthGeneration
@@ -6689,7 +7104,7 @@
       if (r.status === 401) {
         return r.json().catch(function () { return {}; }).then(function (j) {
           if (probeGeneration !== adminUnlockProbeGeneration) return;
-          showAdminLocked('', !!j.recovery);
+          showAdminLocked('', !!j.recovery, false, !!j.installation_recovery);
         });
       }
     }).catch(function () { });
@@ -6720,7 +7135,7 @@
     var hdr = adminBasicAuthorization(p);
     if (!hdr) {
       passInput.value = '';
-      lockHint.textContent = 'Password must use 1 to 64 UTF-8 bytes without control characters.';
+      lockHint.textContent = 'Das Kennwort muss 1 bis 64 UTF-8-Bytes umfassen und darf keine Steuerzeichen enthalten.';
       lockHint.classList.add('lock-err');
       passInput.focus();
       return;
@@ -6743,22 +7158,20 @@
         });
       } else if (r.status === 401) {
         return r.json().catch(function () { return {}; }).then(function (body) {
-          lockHint.textContent = body.recovery
-            ? 'Admin password is missing or invalid. Over SSH, run sudo /usr/local/sbin/avian-admin-control password-reset.'
-            : 'Wrong password.';
+          setAdminLockHint('Falsches Kennwort.', !!body.recovery, !!body.installation_recovery);
           lockHint.classList.add('lock-err');
           passInput.focus();
         });
       } else if (r.status === 429) {
-        lockHint.textContent = 'Too many attempts. Try again shortly.';
+        lockHint.textContent = 'Zu viele Versuche. Bitte warte kurz und versuche es erneut.';
         lockHint.classList.add('lock-err');
         passInput.focus();
       } else {
-        lockHint.textContent = 'auth unavailable.';
+        lockHint.textContent = 'Authentifizierung nicht verfügbar.';
         lockHint.classList.add('lock-err');
       }
     }).catch(function () {
-      lockHint.textContent = 'network error.';
+      lockHint.textContent = 'Netzwerkfehler.';
       lockHint.classList.add('lock-err');
     });
   });
@@ -6770,7 +7183,9 @@
   //     opens externally; rebuilding all of these in our design is on
   //     the follow-up list)
   function menuItemMarkup(it) {
-    var label = escHtml(it && it.label || '');
+    var labels = { settings: 'Einstellungen', system: 'System', logs: 'Protokolle', tools: 'Werkzeuge', educators: 'Pädagogik' };
+    var rawLabel = it && it.label || '';
+    var label = escHtml(labels[rawLabel] || rawLabel);
     var href = escHtml(it && it.href || '');
     var attrs = it && it.native ? '' : ' target="_blank" rel="noopener"';
     var classes = [];
@@ -6866,8 +7281,8 @@
       if (button) {
         button.removeAttribute('aria-busy');
         button.removeAttribute('aria-disabled');
-        button.setAttribute('aria-label', 'Listen to live audio');
-        button.innerHTML = playIcon + '<span>listen</span>';
+        button.setAttribute('aria-label', 'Live-Audio anhören');
+        button.innerHTML = playIcon + '<span>anhören</span>';
       }
       setStatus('');
       quietCanvas();
@@ -6981,10 +7396,10 @@
       if (box) box.setAttribute('data-state', 'error');
       if (button) {
         button.removeAttribute('aria-disabled');
-        button.setAttribute('aria-label', 'Retry live audio');
-        button.innerHTML = '<span>retry</span>';
+        button.setAttribute('aria-label', 'Live-Audio erneut versuchen');
+        button.innerHTML = '<span>Erneut versuchen</span>';
       }
-      setStatus('Live audio unavailable.');
+      setStatus('Live-Audio nicht verfügbar.');
     }
     function recoverStream(established) {
       stop(true);
@@ -7011,9 +7426,9 @@
       box.setAttribute('data-on', 'true');
       box.setAttribute('data-state', 'connecting');
       button.setAttribute('aria-busy', 'true');
-      button.setAttribute('aria-label', 'Stop live audio');
-      button.innerHTML = stopIcon + '<span>stop</span>';
-      setStatus('connecting...');
+      button.setAttribute('aria-label', 'Live-Audio stoppen');
+      button.innerHTML = stopIcon + '<span>Stoppen</span>';
+      setStatus('Verbindung wird hergestellt ...');
       if (!audio) audio = new Audio();
       // A protected grant arrives after this click. Start one persistent
       // media element now so Safari and iOS preserve the click's playback
@@ -7068,10 +7483,10 @@
       mountProtected = nextProtected;
       host.innerHTML = '<div class="live-audio" data-on="false" data-state="idle">'
         + '<div class="pulse" aria-hidden="true"></div>'
-        + '<div class="label">Live audio<span class="hint">raw microphone stream</span></div>'
-        + '<button type="button" data-live-audio-toggle aria-label="Listen to live audio">' + playIcon + '<span>listen</span></button>'
+        + '<div class="label">Live-Audio<span class="hint">direkter Mikrofonstream</span></div>'
+        + '<button type="button" data-live-audio-toggle aria-label="Live-Audio anhören">' + playIcon + '<span>anhören</span></button>'
         + '</div>'
-        + '<canvas class="live-spectro" width="900" height="180" aria-label="Live microphone spectrogram"></canvas>'
+        + '<canvas class="live-spectro" width="900" height="180" aria-label="Live-Mikrofonspektrogramm"></canvas>'
         + '<div class="live-status" role="status" aria-live="polite" aria-atomic="true"></div>';
       box = host.querySelector('.live-audio');
       button = host.querySelector('.live-audio button');
@@ -7114,6 +7529,7 @@
   function renderMenu(menu, auth) {
     adminUnlockProbeGeneration += 1;
     adminAccessState = 'unlocked';
+    document.body.classList.add('av-corrections-enabled');
     adminAuthMeta = normalizeAdminAuthMeta(auth);
     adminLastActivityAt = sharedAdminActivity() || Date.now();
     scheduleAdminIdleLock();
@@ -7232,7 +7648,7 @@
       + '  <div><span class="label">Station location</span></div>'
       + '  <div class="station-pick">'
       + '    <span class="station-coords' + (unset ? ' warn' : '') + '" id="stationCoords">' + where + '</span>'
-      + '    <button type="button" class="pin-btn" id="stationEdit" aria-label="set location on a map">'
+      + '    <button type="button" class="pin-btn" id="stationEdit" aria-label="Standort auf der Karte festlegen">'
       + '      <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
       + '        <path d="M7 12.5s4.2-4 4.2-6.7a4.2 4.2 0 1 0-8.4 0C2.8 8.5 7 12.5 7 12.5Z"/><circle cx="7" cy="5.8" r="1.5"/>'
       + '      </svg>'
@@ -7251,7 +7667,7 @@
       + (hint ? '<span class="hint">' + hint + '</span>' : '')
       + '  </div>'
       + '  <input type="password" class="secret" data-key="' + key + '" autocomplete="off" '
-      + 'placeholder="' + (isSet ? 'saved, paste to replace' : 'paste key') + '">'
+      + 'placeholder="' + (isSet ? 'Gespeichert; zum Ersetzen einfügen' : 'Schlüssel einfügen') + '">'
       + '</div>';
   }
   function settingsText(key, label, value, maxLength) {
@@ -7410,9 +7826,9 @@
     };
     return ''
       + '<div class="menu-row">'
-      + '  <div><span class="label">Theme</span></div>'
-      + '  <div class="seg settings-theme-seg" data-theme-seg role="group" aria-label="Theme"><i class="seg-pill" aria-hidden="true"></i>'
-      + btn('auto', 'Follow system theme', 'follow system') + btn('light', 'Use light theme', 'light') + btn('dark', 'Use dark theme', 'dark') + '</div>'
+      + '  <div><span class="label">Farbschema</span></div>'
+      + '  <div class="seg settings-theme-seg" data-theme-seg role="group" aria-label="Farbschema"><i class="seg-pill" aria-hidden="true"></i>'
+      + btn('auto', 'Systemeinstellung folgen', 'System') + btn('light', 'Helles Design verwenden', 'Hell') + btn('dark', 'Dunkles Design verwenden', 'Dunkel') + '</div>'
       + '</div>';
   }
   // Client-side collage-label switch. It applies instantly and remains a
@@ -7423,8 +7839,8 @@
     var cur = readLS('bird:labels', 'on');
     return ''
       + '<div class="menu-row">'
-      + '  <div><span class="label">Bird names</span><span class="hint">show names alongside birds in the collage</span></div>'
-      + '  <button type="button" class="switch" role="switch" aria-label="Show bird names"'
+      + '  <div><span class="label">Vogelnamen</span><span class="hint">Namen in der Collage neben den Vögeln anzeigen</span></div>'
+      + '  <button type="button" class="switch" role="switch" aria-label="Vogelnamen anzeigen"'
       + '    aria-checked="' + (cur === 'on' ? 'true' : 'false') + '" data-labels-switch></button>'
       + '</div>';
   }
@@ -7448,8 +7864,8 @@
     var on = atlasAlwaysAll();
     return ''
       + '<div class="menu-row">'
-      + '  <div><span class="label">Always show full atlas</span><span class="hint">show every unlocked stamp</span></div>'
-      + '  <button type="button" class="switch" role="switch" aria-label="Always show full atlas"'
+      + '  <div><span class="label">Immer den vollständigen Atlas zeigen</span><span class="hint">alle freigeschalteten Stempel anzeigen</span></div>'
+      + '  <button type="button" class="switch" role="switch" aria-label="Immer den vollständigen Atlas zeigen"'
       + '    aria-checked="' + (on ? 'true' : 'false') + '" data-atlas-always-all></button>'
       + '</div>';
   }
@@ -7457,8 +7873,8 @@
     var on = atlasUsesClassicCards();
     return ''
       + '<div class="menu-row">'
-      + '  <div><span class="label">Classic Atlas cards</span></div>'
-      + '  <button type="button" class="switch" role="switch" aria-label="Classic Atlas cards"'
+      + '  <div><span class="label">Klassische Atlaskarten</span></div>'
+      + '  <button type="button" class="switch" role="switch" aria-label="Klassische Atlaskarten"'
       + '    aria-checked="' + (on ? 'true' : 'false') + '" data-atlas-classic></button>'
       + '</div>';
   }
@@ -7468,49 +7884,49 @@
     var configured = !!security.password_configured;
     var reconciliationNeeded = !!security.policy_reconciliation_needed;
     var hint = reconciliationNeeded
-      ? 'the loaded access policy differs from this saved setting'
+      ? 'die aktive Zugriffsrichtlinie weicht von dieser Einstellung ab'
       : configured
-      ? 'lock Settings, System, Logs, and Tools on direct local connections'
-      : 'From SSH, run: sudo /usr/local/sbin/avian-admin-control password-reset';
-    var details = hint + '. Collage, Atlas, Stats, and recordings stay public. On plain HTTP, this blocks casual access '
-      + 'but does not protect your password from a hostile network.';
+      ? 'Einstellungen, System, Protokolle und Werkzeuge bei lokalen Verbindungen sperren'
+      : 'Führe per SSH aus: sudo /usr/local/sbin/avian-admin-control password-reset';
+    var details = hint + '. Collage, Atlas, Statistiken und Aufnahmen bleiben öffentlich. Bei unverschlüsseltem HTTP erschwert dies den Zugriff, '
+      + 'schützt dein Kennwort aber nicht vor einem unsicheren Netzwerk.';
     var canChangePassword = on && configured;
     return ''
       + '<div class="lan-auth-control" data-lan-auth-control' + (canChangePassword ? ' data-password-change' : '') + '>'
       + '  <div class="menu-row">'
-      + '    <div class="access-copy"><span class="label">Require password on local network</span>'
-      + settingsInfoMarkup('lanAuthTip', 'About local password protection', details)
+      + '    <div class="access-copy"><span class="label">Kennwort im lokalen Netzwerk verlangen</span>'
+      + settingsInfoMarkup('lanAuthTip', 'Zum Kennwortschutz im lokalen Netzwerk', details)
       + '    </div>'
       + '    <div class="lan-auth-head-actions">'
       + (canChangePassword
-        ? '      <button type="button" class="settings-disclosure" data-password-change-open aria-controls="passwordChangeForm" aria-expanded="false">change admin password</button>'
+        ? '      <button type="button" class="settings-disclosure" data-password-change-open aria-controls="passwordChangeForm" aria-expanded="false">Administratorkennwort ändern</button>'
         : '')
       + '    <button type="button" class="switch" role="switch" data-lan-auth'
-      + '      aria-label="Require password on local network" aria-describedby="lanAuthTip"'
+      + '      aria-label="Kennwort im lokalen Netzwerk verlangen" aria-describedby="lanAuthTip"'
       + '      aria-checked="' + (on ? 'true' : 'false') + '"'
       + ((!configured && !on) ? ' disabled' : '') + '></button>'
       + '    </div>'
       + '  </div>'
       + (reconciliationNeeded
-        ? '  <button type="button" class="chip lan-auth-reconcile" data-lan-auth-reconcile>reapply saved access setting</button>'
+        ? '  <button type="button" class="chip lan-auth-reconcile" data-lan-auth-reconcile>Gespeicherte Zugriffseinstellung erneut anwenden</button>'
         : '')
       + '  <form class="lan-auth-confirm" data-lan-auth-confirm hidden>'
-      + '    <label for="lanAuthPassword">Confirm your admin password</label>'
+      + '    <label for="lanAuthPassword">Administratorkennwort bestätigen</label>'
       + '    <div><span class="lan-password-field"><input id="lanAuthPassword" type="password" autocomplete="current-password">'
-      + '      <button type="button" class="lan-password-visibility" data-lan-password-visibility aria-label="Show admin password" aria-pressed="false">'
+      + '      <button type="button" class="lan-password-visibility" data-lan-password-visibility aria-label="Administratorkennwort anzeigen" aria-pressed="false">'
       + '        <span class="eye-show">' + ICON_EYE + '</span><span class="eye-hide">' + ICON_EYE_OFF + '</span></button></span>'
-      + '      <button type="submit" class="chip">turn on</button>'
-      + '      <button type="button" class="chip" data-lan-auth-cancel>cancel</button></div>'
+      + '      <button type="submit" class="chip">Einschalten</button>'
+      + '      <button type="button" class="chip" data-lan-auth-cancel>Abbrechen</button></div>'
       + '  </form>'
       + '  <p class="lan-auth-status" data-lan-auth-status role="status" aria-live="polite" aria-atomic="true"></p>'
       + (canChangePassword
         ? '  <form id="passwordChangeForm" class="password-change-form" data-password-change-form hidden>'
-          + '    <span class="hint">New password: 12 to 64 letters or numbers.</span>'
-          + '    <label>Current password<input type="password" data-password-current autocomplete="current-password" minlength="1" maxlength="64" required></label>'
-          + '    <label>New password<input type="password" data-password-new autocomplete="new-password" minlength="12" maxlength="64" pattern="[A-Za-z0-9]+" required></label>'
-          + '    <label>Confirm new password<input type="password" data-password-confirm autocomplete="new-password" minlength="12" maxlength="64" pattern="[A-Za-z0-9]+" required></label>'
-          + '    <div><button type="submit" class="chip">change password</button>'
-          + '      <button type="button" class="chip" data-password-change-cancel>cancel</button></div>'
+          + '    <span class="hint">Neues Kennwort: 12 bis 64 Buchstaben oder Ziffern.</span>'
+          + '    <label>Aktuelles Kennwort<input type="password" data-password-current autocomplete="current-password" minlength="1" maxlength="64" required></label>'
+          + '    <label>Neues Kennwort<input type="password" data-password-new autocomplete="new-password" minlength="12" maxlength="64" pattern="[A-Za-z0-9]+" required></label>'
+          + '    <label>Neues Kennwort bestätigen<input type="password" data-password-confirm autocomplete="new-password" minlength="12" maxlength="64" pattern="[A-Za-z0-9]+" required></label>'
+          + '    <div><button type="submit" class="chip">Kennwort ändern</button>'
+          + '      <button type="button" class="chip" data-password-change-cancel>Abbrechen</button></div>'
           + '  </form>'
           + '  <p class="lan-auth-status" data-password-change-status role="status" aria-live="polite" aria-atomic="true"></p>'
         : '')
@@ -7529,49 +7945,49 @@
       return '<button type="button" data-v="' + level + '" aria-current="'
         + (level === privacy ? 'true' : 'false') + '">' + level + '</button>';
     }).join('');
-    var sharingDetails = 'BirdWeather receives each bird name, confidence, time, and your station coordinates. '
-      + 'Audio is separate and stays off for a new station unless you turn it on.';
-    var audioDetails = 'This sends the complete recording BirdNET analyzed, not only the detected call. '
-      + 'It may contain people or other nearby sounds.';
-    var privacyDetails = 'BirdNET still analyzes the audio. Level 0 checks the top 10 model candidates for Human, 1 about 60, 2 about 120, and 3 about 180. '
-      + 'A match suppresses local bird detections for that 3-second window and its neighbors. Full recordings are not redacted.';
+    var sharingDetails = 'BirdWeather erhält Vogelnamen, Erkennungssicherheit, Zeitstempel und die Koordinaten deiner Station. '
+      + 'Audio wird getrennt übertragen und ist bei neuen Stationen zunächst deaktiviert.';
+    var audioDetails = 'Übertragen wird die vollständige von BirdNET analysierte Aufnahme, nicht nur der erkannte Ruf. '
+      + 'Sie kann Gespräche oder andere Geräusche aus der Umgebung enthalten.';
+    var privacyDetails = 'BirdNET analysiert das Audio weiterhin. Stufe 0 prüft die 10 wahrscheinlichsten Modellkandidaten auf Menschen, Stufe 1 etwa 60, Stufe 2 etwa 120 und Stufe 3 etwa 180. '
+      + 'Bei einem Treffer werden lokale Vogel-Erkennungen in diesem 3-Sekunden-Fenster und den angrenzenden Fenstern unterdrückt. Aufnahmen werden nicht verändert.';
     return ''
       + '<div class="birdweather-control" data-birdweather-control data-token-configured="' + (configured ? 'true' : 'false') + '">'
       + '  <div class="menu-row birdweather-head">'
-      + '    <div class="access-copy"><span class="label">Share detections with BirdWeather</span>'
-      + settingsInfoMarkup('birdweatherTip', 'About BirdWeather sharing', sharingDetails)
+      + '    <div class="access-copy"><span class="label">Erkennungen mit BirdWeather teilen</span>'
+      + settingsInfoMarkup('birdweatherTip', 'Über das Teilen mit BirdWeather', sharingDetails)
       + '    </div>'
       + '    <div class="birdweather-head-actions">'
-      + '      <button type="button" class="settings-disclosure" data-birdweather-disclosure aria-controls="birdweatherDetails" aria-expanded="' + (enabled ? 'true' : 'false') + '"' + (available ? '' : ' disabled') + '>details</button>'
+      + '      <button type="button" class="settings-disclosure" data-birdweather-disclosure aria-controls="birdweatherDetails" aria-expanded="' + (enabled ? 'true' : 'false') + '"' + (available ? '' : ' disabled') + '>Details</button>'
       + '      <button type="button" class="switch" role="switch" data-birdweather-toggle'
-      + '        aria-label="Share detections with BirdWeather" aria-describedby="birdweatherTip"'
+      + '        aria-label="Erkennungen mit BirdWeather teilen" aria-describedby="birdweatherTip"'
       + '        aria-checked="' + (enabled ? 'true' : 'false') + '"' + (available ? '' : ' disabled') + '></button>'
       + '    </div>'
       + '  </div>'
-      + (available ? '' : '  <p class="birdweather-unavailable" role="status">BirdWeather controls are unavailable on this station.</p>')
+      + (available ? '' : '  <p class="birdweather-unavailable" role="status">BirdWeather-Einstellungen sind auf dieser Station nicht verfügbar.</p>')
       + '  <div id="birdweatherDetails" class="birdweather-details-shell" data-birdweather-details-shell data-open="' + (enabled ? 'true' : 'false') + '" data-settled="' + (enabled ? 'true' : 'false') + '" aria-hidden="' + (enabled ? 'false' : 'true') + '"' + (enabled ? '' : ' hidden inert') + '>'
       + '  <form class="birdweather-details" data-birdweather-details>'
       + '    <div class="birdweather-token">'
       + '      <div class="birdweather-token-editor" data-birdweather-token-editor' + (configured ? ' hidden' : '') + '>'
-      + '        <a id="birdweatherTokenLabel" href="https://app.birdweather.com/account/stations" target="_blank" rel="noopener">Station token</a>'
-      + '        <input type="text" data-birdweather-token aria-labelledby="birdweatherTokenLabel" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="161" placeholder="station token">'
+      + '        <a id="birdweatherTokenLabel" href="https://app.birdweather.com/account/stations" target="_blank" rel="noopener">Stationstoken</a>'
+      + '        <input type="text" data-birdweather-token aria-labelledby="birdweatherTokenLabel" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="161" placeholder="Stationstoken">'
       + '      </div>'
       + '      <div class="birdweather-token-actions" data-birdweather-token-actions' + (configured ? '' : ' hidden') + '>'
-      + '        <a class="birdweather-station-link" data-birdweather-station href="https://app.birdweather.com/account/stations" target="_blank" rel="noopener">view station on BirdWeather</a>'
-      + '        <button type="button" class="birdweather-forget" data-birdweather-forget>forget token</button>'
+      + '        <a class="birdweather-station-link" data-birdweather-station href="https://app.birdweather.com/account/stations" target="_blank" rel="noopener">Station auf BirdWeather ansehen</a>'
+      + '        <button type="button" class="birdweather-forget" data-birdweather-forget>Token löschen</button>'
       + '      </div>'
       + '    </div>'
       + '    <div class="menu-row">'
-      + '      <div class="access-copy"><span class="label">Upload analyzed recordings</span>'
-      + settingsInfoMarkup('birdweatherAudioTip', 'About BirdWeather audio uploads', audioDetails)
+      + '      <div class="access-copy"><span class="label">Analysierte Aufnahmen hochladen</span>'
+      + settingsInfoMarkup('birdweatherAudioTip', 'Über Audio-Uploads an BirdWeather', audioDetails)
       + '      </div>'
       + '      <button type="button" class="switch" role="switch" data-birdweather-audio'
-      + '        aria-label="Upload analyzed recordings" aria-describedby="birdweatherAudioTip"'
+      + '        aria-label="Analysierte Aufnahmen hochladen" aria-describedby="birdweatherAudioTip"'
       + '        aria-checked="' + (state.upload_audio ? 'true' : 'false') + '"></button>'
       + '    </div>'
       + '    <div class="menu-row">'
-      + '      <div class="access-copy"><span class="label">Human-sound filter</span>'
-      + settingsInfoMarkup('birdweatherPrivacyTip', 'About the local human-sound filter', privacyDetails)
+      + '      <div class="access-copy"><span class="label">Filter für menschliche Geräusche</span>'
+      + settingsInfoMarkup('birdweatherPrivacyTip', 'Zum lokalen Filter für menschliche Geräusche', privacyDetails)
       + '      </div>'
       + '      <div class="seg birdweather-privacy" data-birdweather-privacy><i class="seg-pill" aria-hidden="true"></i>' + privacyButtons + '</div>'
       + '    </div>'
@@ -7950,7 +8366,7 @@
     });
     forget.addEventListener('click', function () {
       if (writing || forgetting) return;
-      if (!confirm('Forget the saved BirdWeather station token? Sharing must stay off until a new token is added.')) return;
+      if (!confirm('Gespeichertes BirdWeather-Stationstoken entfernen? Das Teilen bleibt deaktiviert, bis ein neues Token hinzugefügt wird.')) return;
       forgetting = true;
       forget.disabled = true;
       probeSequence += 1;
@@ -7983,7 +8399,7 @@
       password.type = show ? 'text' : 'password';
       if (!passwordVisibility) return;
       passwordVisibility.setAttribute('aria-pressed', show ? 'true' : 'false');
-      passwordVisibility.setAttribute('aria-label', show ? 'Hide admin password' : 'Show admin password');
+      passwordVisibility.setAttribute('aria-label', show ? 'Administratorkennwort ausblenden' : 'Administratorkennwort anzeigen');
     }
 
     function note(message, error) {
@@ -8054,15 +8470,15 @@
       showPassword(false);
       var on = sw.getAttribute('aria-checked') === 'true';
       if (on) {
-        if (!confirm('Turn off local admin password? Anyone on this network will be able to open Settings, System, Logs, and Tools.')) return;
+        if (!confirm('Lokales Administratorkennwort ausschalten? Dann kann jedes Gerät in diesem Netzwerk Einstellungen, System, Protokolle und Werkzeuge öffnen.')) return;
         desired = false;
-        submit.textContent = 'turn off';
+        submit.textContent = 'Ausschalten';
         form.hidden = false;
         note('', false);
         password.focus();
       } else {
         desired = true;
-        submit.textContent = 'turn on';
+        submit.textContent = 'Einschalten';
         form.hidden = false;
         note('', false);
         password.focus();
@@ -8073,7 +8489,7 @@
       closeDd();
       showPassword(false);
       desired = sw.getAttribute('aria-checked') === 'true';
-      submit.textContent = 'reapply';
+      submit.textContent = 'Erneut anwenden';
       form.hidden = false;
       note('Confirm your password to reapply the saved setting.', false);
       password.focus();
@@ -8132,7 +8548,7 @@
       var lanVisibility = control.querySelector('[data-lan-password-visibility]');
       if (lanVisibility) {
         lanVisibility.setAttribute('aria-pressed', 'false');
-        lanVisibility.setAttribute('aria-label', 'Show admin password');
+        lanVisibility.setAttribute('aria-label', 'Administratorkennwort anzeigen');
       }
       if (lanForm) lanForm.hidden = true;
       var lanStatus = control.querySelector('[data-lan-auth-status]');
@@ -8239,7 +8655,7 @@
       var visibility = lanForm.querySelector('[data-lan-password-visibility]');
       if (visibility) {
         visibility.setAttribute('aria-pressed', 'false');
-        visibility.setAttribute('aria-label', 'Show admin password');
+        visibility.setAttribute('aria-label', 'Administratorkennwort anzeigen');
       }
       lanForm.hidden = true;
       var status = control.querySelector('[data-lan-auth-status]');
@@ -8508,7 +8924,7 @@
     if (!button) return;
     if (playing) button.setAttribute('data-active', 'true');
     else button.removeAttribute('data-active');
-    button.setAttribute('aria-label', playing ? 'Pause recording' : 'Play recording');
+    button.setAttribute('aria-label', playing ? 'Aufnahme pausieren' : 'Aufnahme abspielen');
     button.innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
   }
   function setRecordingPosition(row, pct, arm) {
@@ -8573,7 +8989,7 @@
     });
     if (button) {
       button.setAttribute('aria-pressed', enabled ? 'true' : 'false');
-      button.setAttribute('aria-label', enabled ? 'Stop repeating selected section' : 'Repeat a selected section');
+      button.setAttribute('aria-label', enabled ? 'Wiederholung des ausgewählten Abschnitts beenden' : 'Ausgewählten Abschnitt wiederholen');
     }
   }
   function setLoopEnabled(row, enabled) {
@@ -8672,11 +9088,7 @@
     var sp = ((DATA.lifelist && DATA.lifelist.species) || [])
       .find(function (s) { return s.sci === sci; });
     var com = sp ? (sp.com || '') : '';
-    var base = './avian/api/cutout.php?sci=' + encodeURIComponent(sci) +
-      (com ? '&com=' + encodeURIComponent(com) : '') +
-      '&v=' + artRevision(sci, SKETCH_VERSION);
-    var n = +pose || 1;
-    return n > 1 ? base + '&pose=' + n : base;
+    return defaultCutoutSrc(sci, +pose || 1, SKETCH_VERSION, com);
   }
   // ---- On-demand generation (atlas modal) ----
   // The generate button appears only for species with no illustration
@@ -8761,7 +9173,10 @@
     stillThere = stillThere || function () { return document.body.contains(btn); };
     onDone = onDone || function () {
       delete POSTCARD_POSE_CACHE[sci];
-      loadTables(true);
+      // The worker writes its success state just before exiting and releasing
+      // the generation lock. Reuse the bounded refresh retry so the new table
+      // nonce is loaded before any revision-bound PNG URL is constructed.
+      refreshBundleArtwork(ACTIVE_BUNDLE);
     };
     if (adminAccessState !== 'unlocked') {
       genBtnState(btn, 'unlock in menu to generate', false);
@@ -8814,14 +9229,12 @@
         var img = document.getElementById('modalImg');
         var artwork = document.getElementById('modalArtwork');
         var poseToggle = document.getElementById('modalPoseToggle');
-        var freshness = justGenerated[sci] || Date.now();
-        var generatedSrc = sketchSrc(sci, 2) + '&t=' + freshness;
         btn.hidden = true;
         if (artwork) artwork.setAttribute('data-art-state', 'loading');
         if (img) img.classList.add('is-loading');
-        decodePostcardImage(generatedSrc).then(function (ok) {
+        refreshBundleArtwork(ACTIVE_BUNDLE).then(function (loaded) {
           if (request !== POSTCARD_IMAGE_REQUEST || !img) return;
-          if (!ok) {
+          if (!loaded) {
             if (artwork) artwork.setAttribute('data-art-state', 'fallback');
             img.src = './nest-eggs.webp';
             img.dataset.sci = sci;
@@ -8829,25 +9242,34 @@
             img.classList.remove('is-loading');
             return;
           }
-          img.src = generatedSrc;
-          img.dataset.sci = sci;
-          img.alt = sci;
-          rememberPostcardPose(sci, 2);
-          if (artwork) artwork.setAttribute('data-art-state', 'ready');
-          if (poseToggle) {
-            poseToggle.removeAttribute('data-unavailable');
-            [].slice.call(poseToggle.querySelectorAll('button')).forEach(function (poseBtn) {
-              poseBtn.removeAttribute('data-unavailable');
-              poseBtn.setAttribute('aria-current', poseBtn.dataset.pose === '2' ? 'true' : 'false');
+          var generatedSrc = sketchSrc(sci, 2);
+          decodePostcardImage(generatedSrc).then(function (ok) {
+            if (request !== POSTCARD_IMAGE_REQUEST || !img) return;
+            if (!ok) {
+              if (artwork) artwork.setAttribute('data-art-state', 'fallback');
+              img.src = './nest-eggs.webp';
+              img.dataset.sci = sci;
+              img.alt = 'Nest with eggs, bird illustration temporarily unavailable for ' + sci;
+              img.classList.remove('is-loading');
+              return;
+            }
+            img.src = generatedSrc;
+            img.dataset.sci = sci;
+            img.alt = sci;
+            rememberPostcardPose(sci, 2);
+            if (artwork) artwork.setAttribute('data-art-state', 'ready');
+            if (poseToggle) {
+              poseToggle.removeAttribute('data-unavailable');
+              [].slice.call(poseToggle.querySelectorAll('button')).forEach(function (poseBtn) {
+                poseBtn.removeAttribute('data-unavailable');
+                poseBtn.setAttribute('aria-current', poseBtn.dataset.pose === '2' ? 'true' : 'false');
+              });
+              syncPill(poseToggle);
+            }
+            requestAnimationFrame(function () {
+              if (request === POSTCARD_IMAGE_REQUEST) img.classList.remove('is-loading');
             });
-            syncPill(poseToggle);
-          }
-          requestAnimationFrame(function () {
-            if (request === POSTCARD_IMAGE_REQUEST) img.classList.remove('is-loading');
           });
-        });
-        loadTables(true).then(function (loaded) {
-          if (!loaded) return;
           var grid = document.getElementById('atlasGrid');
           requestAnimationFrame(function () {
             if (window.FX && grid) window.FX.run(grid);
@@ -9042,8 +9464,37 @@
     });
   }
 
+  var legacyPostcardPoseButtons = document.getElementById('modalPoseToggle').innerHTML;
+  function configurePostcardChoices(sci) {
+    var toggle = document.getElementById('modalPoseToggle');
+    var slug = slugify(sci);
+    var choices = [];
+    for (var number = 1; number <= 32; number++) {
+      if (DIMS[slug + (number > 1 ? '-' + number : '')]) choices.push(number);
+    }
+    var variants = choices.some(function (number) { return number > 2; })
+      || ACTIVE_BUNDLE.id === 'official-birds-of-america';
+    toggle.classList.toggle('has-variants', variants);
+    toggle.setAttribute('aria-label', variants ? 'Illustration' : 'Pose');
+    if (!variants) {
+      toggle.innerHTML = legacyPostcardPoseButtons;
+    } else {
+      toggle.innerHTML = '<i class="seg-pill" aria-hidden="true"></i>';
+      choices.forEach(function (number) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.pose = String(number);
+        button.setAttribute('aria-label', 'Illustration ' + number);
+        button.textContent = String(number);
+        toggle.appendChild(button);
+      });
+    }
+    return [].slice.call(toggle.querySelectorAll('button'));
+  }
+
   function postcardPoseAvailability(sci, poseBtns) {
-    if (POSTCARD_POSE_CACHE[sci]) return Promise.resolve(POSTCARD_POSE_CACHE[sci]);
+    var cache = POSTCARD_POSE_CACHE;
+    if (cache[sci]) return Promise.resolve(cache[sci]);
     return Promise.all(poseBtns.map(function (b) {
       var pose = +b.dataset.pose;
       return fetch(sketchSrc(sci, pose), { method: 'HEAD', cache: 'no-store' })
@@ -9053,8 +9504,8 @@
       // Cache real availability, never a total transport failure. A temporary
       // offline/worker error may use the nest for this opening, but the next
       // postcard attempt should probe again rather than fossilize that miss.
-      if (results.some(function (result) { return result.ok; })) {
-        POSTCARD_POSE_CACHE[sci] = results;
+      if (cache === POSTCARD_POSE_CACHE && results.some(function (result) { return result.ok; })) {
+        cache[sci] = results;
       }
       return results;
     });
@@ -9088,8 +9539,10 @@
     var artwork = document.getElementById('modalArtwork');
     var genBtn = document.getElementById('modalGenerate');
     var poseToggle = document.getElementById('modalPoseToggle');
-    var poseBtns = [].slice.call(poseToggle.querySelectorAll('button'));
-    var needsArt = tablesReady && !DIMS[slugify(sci)];
+    var poseBtns = configurePostcardChoices(sci);
+    var speciesSlug = slugify(sci);
+    var needsArt = tablesReady && !DIMS[speciesSlug] && !DIMS[speciesSlug + '-2'];
+    var canGenerateArt = needsArt && ACTIVE_BUNDLE.included;
 
     // Reset the visual synchronously. A confirmed missing illustration is a
     // deliberate egg-nest state, not a failed image request; this also means
@@ -9101,8 +9554,8 @@
       b.setAttribute('aria-current', 'false');
     });
     if (genBtn) {
-      genBtn.hidden = !needsArt;
-      if (needsArt) genBtnState(genBtn,
+      genBtn.hidden = !canGenerateArt;
+      if (canGenerateArt) genBtnState(genBtn,
         adminAccessState === 'unlocked' ? 'generate image' : 'unlock in menu to generate',
         false);
     }
@@ -9134,12 +9587,14 @@
           if (result && result.ok) b.removeAttribute('data-unavailable');
           else b.setAttribute('data-unavailable', 'true');
         });
-        // Default to the highest-numbered available pose (in-flight if present,
-        // else perched). No readable pose gets a deterministic nest fallback.
+        // Numbered artwork starts at the first composition; legacy art prefers flight.
+        // No readable choice gets a deterministic nest fallback.
         var rememberedPose = rememberedPostcardPose(sci);
         var pick = available.find(function (candidate) {
           return candidate.pose === rememberedPose;
-        }) || available.slice().sort(function (a, b) { return b.pose - a.pose; })[0];
+        }) || available.slice().sort(function (a, b) {
+          return poseToggle.classList.contains('has-variants') ? a.pose - b.pose : b.pose - a.pose;
+        })[0];
         if (!pick) {
           poseToggle.setAttribute('data-unavailable', 'true');
           if (artwork) artwork.setAttribute('data-art-state', 'fallback');
@@ -9191,7 +9646,6 @@
     document.getElementById('modalSci').textContent = sci;
     var sciParts = sci.trim().split(/\s+/);
     var family = window.STAMPS && window.STAMPS.latinOf ? window.STAMPS.latinOf(sci) : '';
-    if (!family && window.STAMPS && window.STAMPS.familyOf) family = window.STAMPS.familyOf(sci);
     document.getElementById('modalFamily').textContent = family || '-';
     document.getElementById('modalGenus').textContent = sciParts[0] || '-';
     document.getElementById('modalSpecies').textContent = sciParts.slice(1).join(' ') || '-';
@@ -9212,6 +9666,7 @@
     if (previousDistinctive) previousDistinctive.remove();
     document.getElementById('modalRecordings').innerHTML = '<li class="rec-empty">Aufnahmen werden geladen ...</li>';
     document.getElementById('modalRecCount').textContent = '';
+    document.getElementById('modalCorrectionStatus').textContent = '';
     document.getElementById('modalWiki').href = wikiUrl(sci);
     var ebirdLink = document.getElementById('modalEbird');
     var ebirdHref = ebirdUrl(sci);
@@ -9255,7 +9710,7 @@
       rarEl.textContent = ({ common: 'häufig', regular: 'regelmäßig', occasional: 'gelegentlich', rare: 'selten' }[rar] || '-');
       if (rar === 'rare') rarEl.classList.add('rare');
       var dets = j.detections || [];
-      document.getElementById('modalRecCount').textContent = dets.length + (dets.length === 1 ? ' recording' : ' recordings');
+      document.getElementById('modalRecCount').textContent = dets.length + (dets.length === 1 ? ' Aufnahme' : ' Aufnahmen');
       document.getElementById('modalRecordings').innerHTML = dets.length
         ? dets.map(function (d) {
           return '<li class="rec-row" data-file="' + escHtml(d.file || '') + '" data-date="' + escHtml(d.d || '')
@@ -9271,15 +9726,18 @@
             + '<div class="rec-spectro-played"></div>'
             + '<div class="rec-loop-region" aria-hidden="true"></div>'
             + '<div class="rec-spectro-cursor"></div>'
-            + '<div class="rec-spectro-scrub" role="slider" aria-label="Scrub recording spectrogram" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0"></div>'
-            + '<button class="rec-loop-handle" data-edge="start" type="button" role="slider" aria-label="Repeat section start" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="-1"></button>'
-            + '<button class="rec-loop-handle" data-edge="end" type="button" role="slider" aria-label="Repeat section end" aria-valuemin="0" aria-valuemax="100" aria-valuenow="25" tabindex="-1"></button>'
+            + '<div class="rec-spectro-scrub" role="slider" aria-label="Aufnahme im Spektrogramm durchsuchen" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0"></div>'
+            + '<button class="rec-loop-handle" data-edge="start" type="button" role="slider" aria-label="Anfang des Wiederholungsabschnitts" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="-1"></button>'
+            + '<button class="rec-loop-handle" data-edge="end" type="button" role="slider" aria-label="Ende des Wiederholungsabschnitts" aria-valuemin="0" aria-valuemax="100" aria-valuenow="25" tabindex="-1"></button>'
             + '<div class="rec-player-controls">'
             + '<button class="rec-player-toggle" type="button" aria-label="Aufnahme abspielen">' + ICON_PLAY + '</button>'
             + '<span class="rec-player-time" aria-hidden="true">0:00 / --:--</span>'
-            + '<button class="rec-loop-toggle" type="button" aria-label="Repeat a selected section" aria-pressed="false">' + ICON_LOOP + '<span>loop</span></button>'
+            + '<button class="rec-loop-toggle" type="button" aria-label="Ausgewählten Abschnitt wiederholen" aria-pressed="false">' + ICON_LOOP + '<span>Wiederholen</span></button>'
             + '</div>'
             + '</div>'
+            + (/^[a-f0-9]{64}$/.test(d.correction_key || '') && educatorDetectionId(d.detection_id)
+              ? '<button type="button" class="rec-correct" data-key="' + d.correction_key
+                + '" data-sci="' + adminAttr(sci) + '">Als Fehlbestimmung markieren</button>' : '')
             + '</li>';
         }).join('')
         : '<li class="rec-empty">Noch keine Aufnahmen.</li>';
@@ -9306,7 +9764,7 @@
     }).catch(function () {
       if (contentRequest !== POSTCARD_CONTENT_REQUEST) return;
       var desc = document.getElementById('modalDesc');
-      desc.textContent = 'No description available.';
+      desc.textContent = 'Keine Beschreibung verfügbar.';
       desc.classList.add('placeholder');
     });
     return imageReady;
@@ -9455,7 +9913,7 @@
     var existingDistinctive = aboutBody && aboutBody.querySelector('.about-distinctive');
     if (existingDistinctive) existingDistinctive.remove();
     if (!paragraphs.length) {
-      desc.textContent = 'No description available.';
+      desc.textContent = 'Keine Beschreibung verfügbar.';
       desc.classList.add('placeholder');
       return;
     }
@@ -10123,7 +10581,7 @@
       var status = /^(running|paused|stopped)$/.test(item.status || '') ? item.status : 'stopped';
       return {
         id: item.id,
-        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 80) : 'Listening period',
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 80) : 'Hörzeitraum',
         status: status,
         folder_id: validEducatorId(item.folder_id) && item.folder_id.indexOf('f_') === 0 ? item.folder_id : null,
         started_at: typeof item.started_at === 'string' ? item.started_at : '',
@@ -10328,7 +10786,7 @@
       return body;
     }).catch(function (error) {
       if (!adminAuthCancelled(error)) {
-        educatorStatusMessage = error.message || 'Action unavailable.';
+        educatorStatusMessage = error.message || 'Aktion nicht verfügbar.';
         educatorStatusError = true;
       }
       throw error;
@@ -10413,7 +10871,7 @@
       }
       var liveWorkspace = adminBody && adminBody.querySelector('[data-educator-live]');
       if (liveWorkspace) {
-        educatorStatusMessage = error.message || 'Listening periods unavailable.';
+        educatorStatusMessage = error.message || 'Hörzeiträume nicht verfügbar.';
         educatorStatusError = true;
         updateEducatorStatus();
       } else {
@@ -10463,7 +10921,7 @@
       }).catch(function (error) {
         educatorOlderBusy = false;
         if (!adminAuthCancelled(error)) {
-          educatorStatusMessage = error.message || 'Older listening periods unavailable.';
+          educatorStatusMessage = error.message || 'Ältere Hörzeiträume nicht verfügbar.';
           educatorStatusError = true;
           educatorFocusSelector = '[data-load-older]';
           paintEducators();
@@ -10497,16 +10955,16 @@
   function educatorDateLabel(value) {
     var date = new Date(value || '');
     if (isNaN(date.getTime())) return '';
-    return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return date.toLocaleString('de-DE', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   }
   function educatorCaptureAccessibleLabel(capture, duration, started) {
     var birds = capture.species_count === null ? '' : String(capture.species_count);
     var calls = capture.detection_count === null ? '' : String(capture.detection_count);
-    return 'View ' + capture.name + '. Duration ' + duration + '. '
-      + (capture._countsUnavailable ? 'Bird and call counts unavailable. '
-        : (birds ? birds + (birds === '1' ? ' bird' : ' birds') : 'Bird count unavailable') + '. '
-          + (calls ? calls + (calls === '1' ? ' call' : ' calls') : 'Call count unavailable') + '. ')
-      + (started ? 'Started ' + started : 'Start time unavailable') + '.';
+    return capture.name + ' ansehen. Dauer: ' + duration + '. '
+      + (capture._countsUnavailable ? 'Vogel- und Erkennungsanzahl nicht verfügbar. '
+        : (birds ? birds + (birds === '1' ? ' Vogel' : ' Vögel') : 'Vogelanzahl nicht verfügbar') + '. '
+          + (calls ? calls + (calls === '1' ? ' Erkennung' : ' Erkennungen') : 'Erkennungsanzahl nicht verfügbar') + '. ')
+      + (started ? 'Beginn: ' + started : 'Startzeit nicht verfügbar') + '.';
   }
   function educatorCaptureNeedsCounts(capture) {
     if (!capture || capture.status !== 'stopped' || !educatorState
@@ -10793,7 +11251,7 @@
     return true;
   }
   function educatorFolderOptions(selected) {
-    var html = '<option value=""' + (!selected ? ' selected' : '') + '>Unfiled</option>';
+    var html = '<option value=""' + (!selected ? ' selected' : '') + '>Nicht abgelegt</option>';
     (educatorState && educatorState.folders || []).forEach(function (folder) {
       html += '<option value="' + adminAttr(folder.id) + '"' + (folder.id === selected ? ' selected' : '') + '>'
         + adminEsc(folder.name) + '</option>';
@@ -10804,13 +11262,13 @@
     var editing = educatorEditing && educatorEditing.kind === kind && educatorEditing.id === item.id;
     return '<form class="educator-rename" data-rename-form="' + kind + '" data-rename-id="' + adminAttr(item.id) + '"'
       + (editing ? '' : ' hidden') + '>'
-      + '<label class="sr-only" for="rename-' + adminAttr(item.id) + '">Rename ' + kind + '</label>'
+      + '<label class="sr-only" for="rename-' + adminAttr(item.id) + '">' + (kind === 'folder' ? 'Ordner' : 'Hörzeitraum') + ' umbenennen</label>'
       + '<input id="rename-' + adminAttr(item.id) + '" name="name" maxlength="80" value="' + adminAttr(item.name) + '" required>'
-      + '<button type="submit">save</button><button type="button" data-rename-cancel>cancel</button></form>';
+      + '<button type="submit">Speichern</button><button type="button" data-rename-cancel>Abbrechen</button></form>';
   }
   function educatorMoreButton(kind, item, hidden) {
     return '<button type="button" class="educator-more" data-educator-menu-trigger data-educator-menu-kind="' + kind
-      + '" data-educator-menu-id="' + adminAttr(item.id) + '" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for '
+      + '" data-educator-menu-id="' + adminAttr(item.id) + '" aria-haspopup="menu" aria-expanded="false" aria-label="Aktionen für '
       + adminAttr(item.name) + '"' + (hidden ? ' hidden' : '') + '>' + ICON_MORE_VERTICAL + '</button>';
   }
   function educatorCaptureRow(capture) {
@@ -10827,10 +11285,10 @@
     var headingId = 'educator-capture-heading-' + capture.id;
     var accessibleLabel = typeof educatorCaptureAccessibleLabel === 'function'
       ? educatorCaptureAccessibleLabel(capture, duration, started)
-      : 'View ' + capture.name + '. Duration ' + duration + '. '
-        + (birds ? birds + (birds === '1' ? ' bird' : ' birds') : 'Bird count unavailable') + '. '
-        + (calls ? calls + (calls === '1' ? ' call' : ' calls') : 'Call count unavailable') + '. '
-        + (started ? 'Started ' + started : 'Start time unavailable') + '.';
+      : capture.name + ' ansehen. Dauer: ' + duration + '. '
+        + (birds ? birds + (birds === '1' ? ' Vogel' : ' Vögel') : 'Vogelanzahl nicht verfügbar') + '. '
+        + (calls ? calls + (calls === '1' ? ' Erkennung' : ' Erkennungen') : 'Erkennungsanzahl nicht verfügbar') + '. '
+        + (started ? 'Beginn: ' + started : 'Startzeit nicht verfügbar') + '.';
     var needsCounts = typeof educatorCaptureNeedsCounts === 'function'
       ? educatorCaptureNeedsCounts(capture)
       : capture.status === 'stopped'
@@ -10862,23 +11320,23 @@
     var bodyId = 'educator-items-' + folder.id;
     var accessibleName = folder.name;
     var total = Number.isFinite(+expectedTotal) ? Math.max(captures.length, +expectedTotal) : captures.length;
-    var count = captures.length < total ? captures.length + ' of ' + total : String(total);
+    var count = captures.length < total ? captures.length + ' von ' + total : String(total);
     var accessibleCount = captures.length < total
-      ? count + ' listening periods loaded'
-      : count + (total === 1 ? ' listening period' : ' listening periods');
+      ? count + ' Hörzeiträume geladen'
+      : count + (total === 1 ? ' Hörzeitraum' : ' Hörzeiträume');
     return '<section class="educator-folder" id="educator-' + adminAttr(folder.id)
       + '" aria-label="' + adminAttr(accessibleName) + '" data-collapsed="' + (collapsed ? 'true' : 'false') + '">'
       + '<header class="educator-folder-row" data-educator-row-kind="folder" data-educator-row-id="' + adminAttr(id) + '">'
-      + '<button type="button" class="educator-row-view educator-folder-view" data-view-folder="' + adminAttr(id) + '" data-folder-heading aria-label="View '
+      + '<button type="button" class="educator-row-view educator-folder-view" data-view-folder="' + adminAttr(id)       + '" data-folder-heading aria-label="Ordner '
       + adminAttr(accessibleName) + '. ' + adminAttr(accessibleCount) + '."' + (editing ? ' hidden' : '') + '><span class="educator-inline-name" id="' + adminAttr(headingId) + '">'
       + adminEsc(folder.name) + '</span><span class="educator-count">' + count + '</span></button>'
       + educatorRenameHtml('folder', folder) + educatorMoreButton('folder', folder, editing)
       + '<button type="button" class="educator-caret" data-folder-toggle="' + adminAttr(id) + '" aria-expanded="' + (collapsed ? 'false' : 'true')
-      + '" aria-controls="' + adminAttr(bodyId) + '" aria-label="' + (collapsed ? 'Expand ' : 'Collapse ') + adminAttr(accessibleName)
+      + '" aria-controls="' + adminAttr(bodyId) + '" aria-label="' + (collapsed ? 'Aufklappen: ' : 'Zuklappen: ') + adminAttr(accessibleName)
       + '"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 2 4 4-4 4"/></svg></button></header>'
       + '<div class="educator-folder-body" id="' + adminAttr(bodyId) + '"' + (collapsed ? ' hidden' : '') + '>'
       + (captures.length ? '<ol>' + captures.map(educatorCaptureRow).join('') + '</ol>'
-        : '<p class="educator-empty">' + (total ? 'Load older to see listening periods.' : 'No listening periods.') + '</p>')
+        : '<p class="educator-empty">' + (total ? 'Lade ältere Einträge, um Hörzeiträume zu sehen.' : 'Keine Hörzeiträume vorhanden.') + '</p>')
       + '</div></section>';
   }
   function syncEducatorStartSubmit(input) {
@@ -10889,40 +11347,41 @@
     if (button) {
       button.setAttribute('data-has-name', hasName ? 'true' : 'false');
       button.setAttribute('aria-label', hasName
-        ? 'Start new listening period' : 'Start new listening period with date and time');
+        ? 'Neuen Hörzeitraum starten' : 'Neuen Hörzeitraum mit Datum und Uhrzeit starten');
     }
     return hasName;
   }
   function educatorActiveHtml(active) {
     if (!active) {
-      return '<form class="educator-active educator-start" id="educatorStart"><label for="educatorStartName"><span class="label">New listening period</span></label>'
+      return '<form class="educator-active educator-start" id="educatorStart"><label for="educatorStartName"><span class="label">Neuer Hörzeitraum</span></label>'
         + '<div class="educator-start-action"><input id="educatorStartName" name="name" maxlength="80" value="' + adminAttr(educatorStartDraft)
-        + '" placeholder="session name" autocomplete="off"><button type="submit" data-educator-start-submit data-has-name="'
+        + '" placeholder="Name des Hörzeitraums" autocomplete="off"><button type="submit" data-educator-start-submit data-has-name="'
         + (String(educatorStartDraft || '').trim() ? 'true' : 'false') + '" aria-label="'
-        + (String(educatorStartDraft || '').trim() ? 'Start new listening period' : 'Start new listening period with date and time') + '">'
+        + (String(educatorStartDraft || '').trim() ? 'Neuen Hörzeitraum starten' : 'Neuen Hörzeitraum mit Datum und Uhrzeit starten') + '">'
         + '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7h8.5M7.5 3.5 11 7l-3.5 3.5"/></svg></button></div></form>';
     }
     var running = active.status === 'running';
+    var statusLabel = running ? 'Läuft' : 'Pausiert';
     var editing = educatorEditing && educatorEditing.kind === 'capture' && educatorEditing.id === active.id;
     return '<div class="educator-active" id="educator-' + adminAttr(active.id) + '" data-status="' + adminAttr(active.status)
       + '" data-educator-row-kind="active" data-educator-row-id="' + adminAttr(active.id) + '">'
-      + '<div class="educator-active-head"><div class="educator-active-copy"' + (editing ? ' hidden' : '') + '><span class="educator-state"><i aria-hidden="true"></i>' + adminEsc(active.status) + '</span>'
+      + '<div class="educator-active-head"><div class="educator-active-copy"' + (editing ? ' hidden' : '') + '><span class="educator-state"><i aria-hidden="true"></i>' + statusLabel + '</span>'
       + '<strong>' + adminEsc(active.name) + '</strong>'
       + '<time data-educator-elapsed data-capture-id="' + adminAttr(active.id) + '">' + educatorDurationLabel(educatorDurationSeconds(active)) + '</time></div>'
       + educatorRenameHtml('capture', active) + educatorMoreButton('active', active, editing) + '</div>'
       + '<div class="educator-row-actions"><button type="button" data-educator-action="' + (running ? 'pause' : 'resume') + '" data-id="' + adminAttr(active.id) + '" aria-label="'
-      + (running ? 'Pause ' : 'Resume ') + adminAttr(active.name) + '">'
-      + (running ? 'pause' : 'resume') + '</button>'
-      + '<button type="button" class="educator-primary" data-educator-action="stop" data-id="' + adminAttr(active.id) + '" aria-label="Stop ' + adminAttr(active.name) + '">stop</button></div></div>';
+      + (running ? 'Pausieren: ' : 'Fortsetzen: ') + adminAttr(active.name) + '">'
+      + (running ? 'Pausieren' : 'Fortsetzen') + '</button>'
+      + '<button type="button" class="educator-primary" data-educator-action="stop" data-id="' + adminAttr(active.id) + '" aria-label="Beenden: ' + adminAttr(active.name) + '">Beenden</button></div></div>';
   }
   function educatorLivePanelHtml() {
     return '<section class="educator-live-panel admin-card" data-live-panel data-wide="' + (educatorLiveWide ? 'true' : 'false') + '">'
       + '<div class="educator-live" data-educator-live></div></section>';
   }
   function educatorDisplayHtml() {
-    return '<div class="educator-display admin-card"><div class="menu-row"><div><span class="label">Display mode</span><span class="hint">'
-      + 'Hide page controls until you move to an edge.'
-      + '</span></div><button type="button" class="switch" role="switch" aria-label="Display mode" aria-checked="'
+    return '<div class="educator-display admin-card"><div class="menu-row"><div><span class="label">Anzeigemodus</span><span class="hint">'
+      + 'Seitensteuerung ausblenden, bis du den Mauszeiger an einen Rand bewegst.'
+      + '</span></div><button type="button" class="switch" role="switch" aria-label="Anzeigemodus" aria-checked="'
       + (displayModeEnabled() ? 'true' : 'false') + '" aria-disabled="false" data-display-mode></button></div></div>';
   }
   function updateEducatorElapsed() {
@@ -10954,13 +11413,13 @@
     var activeId = educatorState.active && educatorState.active.id;
     var saved = educatorState.captures.filter(function (capture) { return capture.id !== activeId; });
     var folderComposer = educatorFolderComposerOpen
-      ? '<form class="educator-new-folder" id="educatorNewFolder"><label class="sr-only" for="educatorFolderName">Folder name</label>'
+      ? '<form class="educator-new-folder" id="educatorNewFolder"><label class="sr-only" for="educatorFolderName">Ordnername</label>'
         + '<input id="educatorFolderName" name="name" maxlength="80" value="' + adminAttr(educatorFolderDraft)
-        + '" placeholder="Folder name" required><button type="submit">create</button><button type="button" data-folder-create-cancel>cancel</button></form>'
+        + '" placeholder="Ordnername" required><button type="submit">Erstellen</button><button type="button" data-folder-create-cancel>Abbrechen</button></form>'
       : '';
     var savedHtml = '<div class="educator-saved-header"><div class="educator-saved-header-row">'
-      + '<div class="educator-table-head" aria-hidden="true"><span class="educator-name-head">Listening period</span><span class="educator-duration-head">Duration</span><span class="educator-birds-head">Birds</span><span class="educator-calls-head">Calls</span><span class="educator-started-head">Started</span><span class="educator-counts-head">Birds / calls</span></div>'
-      + '<button type="button" class="educator-folder-add" data-folder-create-open aria-label="Create new folder" aria-expanded="'
+      + '<div class="educator-table-head" aria-hidden="true"><span class="educator-name-head">Hörzeitraum</span><span class="educator-duration-head">Dauer</span><span class="educator-birds-head">Vögel</span><span class="educator-calls-head">Erkennungen</span><span class="educator-started-head">Beginn</span><span class="educator-counts-head">Vögel / Erkennungen</span></div>'
+      + '<button type="button" class="educator-folder-add" data-folder-create-open aria-label="Neuen Ordner erstellen" aria-expanded="'
       + (educatorFolderComposerOpen ? 'true' : 'false') + '"' + (educatorFolderComposerOpen ? ' aria-controls="educatorNewFolder"' : '')
       + '>' + ICON_FOLDER_PLUS + '</button></div>' + folderComposer + '</div>';
     educatorState.folders.forEach(function (folder) {
@@ -10970,22 +11429,22 @@
     });
     var unfiled = saved.filter(function (capture) { return !capture.folder_id; });
     if (unfiled.length) {
-      savedHtml += '<ol class="educator-unfiled" aria-label="Unfiled listening periods">'
+      savedHtml += '<ol class="educator-unfiled" aria-label="Nicht abgelegte Hörzeiträume">'
         + unfiled.map(educatorCaptureRow).join('') + '</ol>';
     } else if (!educatorState.folders.length) {
-      savedHtml += '<p class="educator-empty educator-saved-empty">No listening periods.</p>';
+      savedHtml += '<p class="educator-empty educator-saved-empty">Keine Hörzeiträume vorhanden.</p>';
     }
     if (educatorCapturePage.more) {
       savedHtml += '<div class="educator-load-older"><button type="button" data-load-older'
         + (educatorOlderBusy ? ' disabled aria-busy="true"' : '') + '>'
-        + (educatorOlderBusy ? 'loading...' : 'load older') + '</button><span>'
-        + educatorCaptureOrder.length + ' of ' + educatorCapturePage.total + '</span></div>';
+        + (educatorOlderBusy ? 'Wird geladen ...' : 'Ältere laden') + '</button><span>'
+        + educatorCaptureOrder.length + ' von ' + educatorCapturePage.total + '</span></div>';
     }
-    var html = '<div class="educator-workspace' + (educatorLiveWide ? ' live-wide' : '') + '"><aside class="educator-controls" aria-label="Listening controls">'
+    var html = '<div class="educator-workspace' + (educatorLiveWide ? ' live-wide' : '') + '"><aside class="educator-controls" aria-label="Hörzeitraum-Steuerung">'
       + educatorActiveHtml(educatorState.active) + educatorLivePanelHtml() + educatorDisplayHtml()
       + '<p class="educator-status' + (educatorStatusError ? ' error' : '') + '" role="status" aria-live="polite" aria-atomic="true">'
       + adminEsc(educatorStatusMessage) + '</p></aside>'
-      + '<section class="educator-saved" data-educator-saved tabindex="0" aria-labelledby="educatorSavedTitle"><h2 class="sr-only" id="educatorSavedTitle">Saved listening periods</h2>'
+      + '<section class="educator-saved" data-educator-saved tabindex="0" aria-labelledby="educatorSavedTitle"><h2 class="sr-only" id="educatorSavedTitle">Gespeicherte Hörzeiträume</h2>'
       + savedHtml + '</section></div>';
     replaceEducatorBody(html);
     wireEducators();
@@ -11017,7 +11476,7 @@
       return;
     }
     if (!educatorStatusMessage) {
-      educatorStatusMessage = error && error.message || 'Action unavailable.';
+      educatorStatusMessage = error && error.message || 'Aktion nicht verfügbar.';
       educatorStatusError = true;
     }
     updateEducatorStatus();
@@ -11079,12 +11538,12 @@
         + icon + '</span><span>' + label + '</span></button>';
     }
     if (kind === 'capture') {
-      return item('move', 'Move', ICON_MOVE) + item('rename', 'Rename', ICON_RENAME)
-        + item('remove', 'Remove', ICON_REMOVE, true);
+      return item('move', 'Verschieben', ICON_MOVE) + item('rename', 'Umbenennen', ICON_RENAME)
+        + item('remove', 'Entfernen', ICON_REMOVE, true);
     }
-    if (kind === 'active') return item('move', 'Move', ICON_MOVE) + item('rename', 'Rename', ICON_RENAME);
-    if (kind === 'folder') return item('rename', 'Rename', ICON_RENAME) + item('remove', 'Remove', ICON_REMOVE, true);
-    if (kind === 'pane') return item('create-folder', 'Create new folder', ICON_FOLDER_PLUS);
+    if (kind === 'active') return item('move', 'Verschieben', ICON_MOVE) + item('rename', 'Umbenennen', ICON_RENAME);
+    if (kind === 'folder') return item('rename', 'Umbenennen', ICON_RENAME) + item('remove', 'Entfernen', ICON_REMOVE, true);
+    if (kind === 'pane') return item('create-folder', 'Neuen Ordner erstellen', ICON_FOLDER_PLUS);
     return '';
   }
   function positionEducatorPopover(popover, anchor, point) {
@@ -11131,8 +11590,8 @@
     menu.className = 'educator-action-menu';
     menu.id = 'educatorActionMenu';
     menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', kind === 'capture' || kind === 'active' ? 'Listening period actions'
-      : (kind === 'folder' ? 'Folder actions' : 'Saved listening period actions'));
+    menu.setAttribute('aria-label', kind === 'capture' || kind === 'active' ? 'Aktionen für den Hörzeitraum'
+      : (kind === 'folder' ? 'Ordneraktionen' : 'Aktionen für gespeicherte Hörzeiträume'));
     menu.innerHTML = educatorActionMenuItems(kind);
     adminBody.appendChild(menu);
     var returnFocus = trigger && adminBody.contains(trigger) ? trigger : null;
@@ -11165,10 +11624,10 @@
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-modal', 'false');
     popover.setAttribute('aria-labelledby', 'educatorMoveTitle');
-    popover.innerHTML = '<form data-educator-move-form><strong id="educatorMoveTitle">Move listening period</strong>'
-      + '<label for="educatorMoveFolder">Folder</label><select id="educatorMoveFolder" name="folder" data-educator-move-select>'
-      + educatorFolderOptions(capture.folder_id) + '</select><div><button type="button" data-educator-move-cancel>cancel</button>'
-      + '<button type="submit" class="educator-primary">move</button></div></form>';
+    popover.innerHTML = '<form data-educator-move-form><strong id="educatorMoveTitle">Hörzeitraum verschieben</strong>'
+      + '<label for="educatorMoveFolder">Ordner</label><select id="educatorMoveFolder" name="folder" data-educator-move-select>'
+      + educatorFolderOptions(capture.folder_id) + '</select><div><button type="button" data-educator-move-cancel>Abbrechen</button>'
+      + '<button type="submit" class="educator-primary">Verschieben</button></div></form>';
     adminBody.appendChild(popover);
     educatorMoveState = { id: capture.id, popover: popover, returnFocus: returnFocus };
     positionEducatorPopover(popover, returnFocus, null);
@@ -11187,7 +11646,7 @@
         .then(function () {
           closeEducatorMovePopover(false);
           educatorFocusSelector = '#educator-' + current.id + ' [data-educator-menu-trigger]';
-          return finishEducatorAction('Listening period moved.');
+          return finishEducatorAction('Hörzeitraum verschoben.');
         }).catch(handleEducatorActionError);
     });
     var cancel = popover.querySelector('[data-educator-move-cancel]');
@@ -11217,19 +11676,19 @@
   }
   function removeEducatorCapture(id) {
     var capture = educatorCapture(id);
-    if (!capture || !confirm('Remove this saved listening period? Detections and recordings stay on the station.')) return false;
+    if (!capture || !confirm('Diesen gespeicherten Hörzeitraum entfernen? Erkennungen und Aufnahmen bleiben auf der Station erhalten.')) return false;
     educatorPost('delete-capture', { id: capture.id, revision: capture.revision }).then(function () {
       if (educatorScopeId() === capture.id) applyEducatorScope(null, { refresh: true });
       educatorFocusSelector = capture.folder_id
         ? '#educator-' + capture.folder_id + ' [data-folder-heading]'
         : '[data-folder-create-open]';
-      return finishEducatorAction('Listening period removed.');
+      return finishEducatorAction('Hörzeitraum entfernt.');
     }).catch(handleEducatorActionError);
     return true;
   }
   function removeEducatorFolder(id) {
     var folder = educatorFolder(id);
-    if (!folder || !confirm('Remove this folder? Its listening periods move to Unfiled.')) return false;
+    if (!folder || !confirm('Diesen Ordner entfernen? Die Hörzeiträume werden zu „Nicht abgelegt“ verschoben.')) return false;
     var moved = educatorState.captures.find(function (capture) {
       return capture.folder_id === folder.id && (!educatorState.active || capture.id !== educatorState.active.id);
     });
@@ -11238,7 +11697,7 @@
       educatorFocusSelector = moved
         ? '#educator-' + moved.id + ' [data-view-capture]'
         : '[data-folder-create-open]';
-      return finishEducatorAction('Folder removed.');
+      return finishEducatorAction('Ordner entfernt.');
     }).catch(handleEducatorActionError);
     return true;
   }
@@ -11462,7 +11921,7 @@
             applyEducatorScope(activeScope, { explicit: false, clearExplicit: true, refresh: true });
             educatorFocusSelector = '[data-educator-action="pause"]';
           }
-          return finishEducatorAction('Listening period started.');
+          return finishEducatorAction('Hörzeitraum gestartet.');
         }).catch(handleEducatorActionError);
       });
     }
@@ -11481,7 +11940,7 @@
           var created = body.result && body.result.folder;
           if (created && cleared) educatorFocusSelector = '#educator-' + created.id + ' [data-folder-heading]';
           else if (!cleared && educatorFolderComposerOpen) educatorFocusSelector = '#educatorFolderName';
-          return finishEducatorAction('Folder created.');
+          return finishEducatorAction('Ordner erstellt.');
         }).catch(handleEducatorActionError);
       });
     }
@@ -11500,7 +11959,8 @@
           } else {
             educatorFocusSelector = '[data-educator-action="' + (action === 'pause' ? 'resume' : 'pause') + '"]';
           }
-          return finishEducatorAction(action === 'stop' ? 'Listening period saved.' : 'Listening period ' + (action === 'pause' ? 'paused.' : 'resumed.'));
+          return finishEducatorAction(action === 'stop' ? 'Hörzeitraum gespeichert.'
+            : 'Hörzeitraum ' + (action === 'pause' ? 'pausiert.' : 'fortgesetzt.'));
         }).catch(handleEducatorActionError);
       });
     });
@@ -11537,7 +11997,7 @@
         if (!item || !name) return;
         educatorPost('rename-' + kind, { id: item.id, revision: item.revision, name: name }).then(function () {
           closeEducatorRename(kind, item.id);
-          return finishEducatorAction(kind === 'capture' ? 'Listening period renamed.' : 'Folder renamed.');
+          return finishEducatorAction(kind === 'capture' ? 'Hörzeitraum umbenannt.' : 'Ordner umbenannt.');
         }).catch(function (error) {
           if (error && error.conflict) closeEducatorRename(kind, item.id);
           handleEducatorActionError(error);
@@ -11583,7 +12043,7 @@
     educatorFolderDraft = '';
     educatorFolderComposerOpen = false;
     educatorLiveWide = false;
-    adminBody.innerHTML = '<div class="educator-loading" role="status">Loading listening periods...</div>';
+    adminBody.innerHTML = '<div class="educator-loading" role="status">Hörzeiträume werden geladen ...</div>';
     educatorLoad({ force: true });
     adminPollT = setInterval(function () {
       if (!document.hidden && adminSect === 'educators' && !educatorActionBusy) educatorLoad();
@@ -11591,11 +12051,11 @@
   }
 
   var ADMIN_TITLES = {
-    settings: 'Settings',
+    settings: 'Einstellungen',
     system: 'System',
-    logs: 'Logs',
-    tools: 'Tools',
-    educators: 'Educators',
+    logs: 'Protokolle',
+    tools: 'Werkzeuge',
+    educators: 'Pädagogik',
   };
   function syncAdminTitlePin() {
     adminTitleFrame = 0;
@@ -11687,6 +12147,7 @@
       discardPendingSettings();
       if (settingsInfoCleanup) settingsInfoCleanup();
       if (settingsAccessCleanup) settingsAccessCleanup();
+      if (window.AVIAN_BUNDLES) window.AVIAN_BUNDLES.unmount();
     }
     if (adminSect === 'educators' && section !== 'educators') {
       if (typeof stopEducatorCountObservation === 'function') {
@@ -11741,6 +12202,7 @@
       discardPendingSettings();
       if (settingsInfoCleanup) settingsInfoCleanup();
       if (settingsAccessCleanup) settingsAccessCleanup();
+      if (window.AVIAN_BUNDLES) window.AVIAN_BUNDLES.unmount();
     }
     if (previousAdminSect === 'educators') {
       if (typeof stopEducatorCountObservation === 'function') {
@@ -12013,26 +12475,32 @@
       && state.dependencies.sqlite3 && state.remote && state.remote.configured);
   }
 
+  function archiveRunningState(state) {
+    return !!(state && state.service
+      && ['active', 'activating', 'deactivating'].indexOf(state.service.active) !== -1);
+  }
+
   function archiveSettingsRow(initialState) {
-    var configured = archiveConfiguredState(initialState);
-    var enabled = configured && initialState.timer && initialState.timer.enabled === 'enabled';
+    var enabled = initialState && initialState.ok && initialState.timer && initialState.timer.enabled === 'enabled';
+    var open = enabled || archiveRunningState(initialState);
     var remoteName = initialState && initialState.remote && initialState.remote.name || 'gdrive';
-    var archiveDetails = 'Back up completed days to Google Drive. Before first use, run rclone config on the Pi, name the remote '
-      + adminEsc(remoteName) + ', choose drive.file, then return here and use the button beside the command.';
+    var archiveDetails = 'Abgeschlossene Tage in Google Drive sichern. Führe vor der ersten Nutzung rclone config auf dem Pi aus, nenne die Verbindung '
+      + adminEsc(remoteName) + ', wähle drive.file und kehre dann hierher zurück. '
+      + 'Beim Ausschalten entfallen künftige Sicherungen. Mit „Sicherung stoppen“ beendest du einen laufenden Vorgang. Bereits gespeicherte Dateien bleiben in Drive.';
     return ''
       + '<div class="archive-settings-control" data-archive-control aria-busy="' + (initialState ? 'false' : 'true') + '">'
       + '  <div class="menu-row archive-settings-head">'
-      + '    <div class="access-copy"><span class="label">Nightly Drive backup</span>'
-      + settingsInfoMarkup('archiveBackupTip', 'About Nightly Drive backup', archiveDetails)
+      + '    <div class="access-copy"><span class="label">Nächtliche Drive-Sicherung</span>'
+      + settingsInfoMarkup('archiveBackupTip', 'Über die nächtliche Drive-Sicherung', archiveDetails)
       + '    </div>'
       + '    <div class="archive-settings-head-actions">'
-      + '      <button type="button" class="settings-disclosure" data-archive-disclosure aria-controls="archiveSettingsDetails" aria-expanded="' + (enabled ? 'true' : 'false') + '">details</button>'
-      + '      <button type="button" class="switch" role="switch" data-archive-toggle aria-label="Nightly Drive backup" aria-describedby="archiveBackupTip" aria-checked="' + (enabled ? 'true' : 'false') + '"></button>'
+      + '      <button type="button" class="settings-disclosure" data-archive-disclosure aria-controls="archiveSettingsDetails" aria-expanded="' + (open ? 'true' : 'false') + '">Details</button>'
+      + '      <button type="button" class="switch" role="switch" data-archive-toggle aria-label="Nächtliche Drive-Sicherung" aria-describedby="archiveBackupTip" aria-checked="' + (enabled ? 'true' : 'false') + '"></button>'
       + '    </div>'
       + '  </div>'
       + '  <div id="archiveSettingsDetails" class="birdweather-details-shell archive-details-shell" data-archive-details-shell'
-      + '    data-open="' + (enabled ? 'true' : 'false') + '" data-settled="' + (enabled ? 'true' : 'false') + '"'
-      + '    aria-hidden="' + (enabled ? 'false' : 'true') + '"' + (enabled ? '' : ' hidden inert') + '>'
+      + '    data-open="' + (open ? 'true' : 'false') + '" data-settled="' + (open ? 'true' : 'false') + '"'
+      + '    aria-hidden="' + (open ? 'false' : 'true') + '"' + (open ? '' : ' hidden inert') + '>'
       + '    <div class="archive-settings-details" data-archive-details></div>'
       + '  </div>'
       + '</div>';
@@ -12050,7 +12518,8 @@
     var archiveNotice = initialState && initialState.error || '';
     var archiveNoticeAction = archiveNotice ? 'refresh' : '';
     var archiveNoticeError = !!archiveNotice;
-    var archiveOpen = !!(archiveState && archiveState.timer && archiveState.timer.enabled === 'enabled');
+    var archiveOpen = !!(archiveState && archiveState.timer && archiveState.timer.enabled === 'enabled')
+      || archiveRunningState(archiveState);
     var archiveBusy = false;
     var archiveBusyAction = '';
     var archiveSequence = 0;
@@ -12152,7 +12621,16 @@
     function archiveDetail(state) {
       var configured = archiveConfiguredState(state);
       if (!configured && !archiveOpen) return '';
+      var enabled = state && state.timer && state.timer.enabled === 'enabled';
+      var running = archiveRunningState(state);
+      var stopping = running && state.service.active === 'deactivating';
       var inner = '<div class="archive-detail' + (configured ? ' is-controls' : '') + '">';
+      if (!enabled && running) inner += '<p>Nightly backup is off. The current backup is still running.</p>';
+      if (running) {
+        inner += archiveActionRow('<button type="button" class="archive-button quiet" data-archive-action="stop"'
+          + (archiveBusy || stopping ? ' disabled' : '') + '>'
+          + (stopping || archiveBusyAction === 'stop' ? 'stopping...' : 'stop backup') + '</button>', 'stop');
+      }
       if (!state) {
         if (archiveFailureKind === 'helper') {
           inner += '<p>Refresh the archive helper after updating.</p>'
@@ -12192,8 +12670,6 @@
             : '')
           + '</div>';
       } else {
-        var enabled = state.timer && state.timer.enabled === 'enabled';
-        var running = state.service && (state.service.active === 'active' || state.service.active === 'activating');
         inner += '<div class="archive-run-row">'
           + '<button type="button" class="archive-button quiet archive-run-button" data-archive-action="run"'
           + (running || archiveBusy ? ' disabled' : '') + '>' + (running ? 'running...' : 'run now') + '</button>'
@@ -12204,7 +12680,9 @@
             state.purge ? 'purge-off' : 'purge-on', archiveBusy || running || !canPurge,
             'Run the archive once before enabling local cleanup.');
         }
-        if (archiveNoticeError) inner += '<div class="archive-command-error">' + adminEsc(archiveNotice) + '</div>';
+      }
+      if (state && archiveNoticeError && (configured || archiveNoticeAction === 'disable' || archiveNoticeAction === 'stop')) {
+        inner += '<div class="archive-command-error">' + adminEsc(archiveNotice) + '</div>';
       }
       return inner + '</div>';
     }
@@ -12249,8 +12727,7 @@
     });
 
     function paintArchive() {
-      var configured = archiveConfiguredState(archiveState);
-      var enabled = configured && archiveState.timer && archiveState.timer.enabled === 'enabled';
+      var enabled = archiveState && archiveState.timer && archiveState.timer.enabled === 'enabled';
       control.setAttribute('aria-busy', archiveBusy ? 'true' : 'false');
       mainSwitch.disabled = archiveBusy;
       mainSwitch.setAttribute('aria-checked', enabled ? 'true' : 'false');
@@ -12258,7 +12735,7 @@
       retentionControls(null, null, archiveBusy || enabled);
     }
 
-    function loadArchiveStatus() {
+    function loadArchiveStatus(afterDisable) {
       var request = ++archiveSequence;
       return adminFetch('./avian/api/archive.php', { credentials: 'same-origin', cache: 'no-store' })
         .then(function (response) {
@@ -12277,7 +12754,9 @@
               archiveNotice = '';
               archiveNoticeAction = '';
             }
-            paintArchive();
+            if (afterDisable && archiveRunningState(result)) {
+              openDetails(true);
+            } else paintArchive();
           });
         }).catch(function (error) {
           if (request !== archiveSequence || adminAuthCancelled(error)) return;
@@ -12302,7 +12781,7 @@
         : action === 'install' ? 'installing...'
           : action === 'enable' ? 'enabling...'
             : action === 'disable' ? 'disabling...'
-              : 'saving...';
+              : action === 'stop' ? 'stopping...' : 'saving...';
       paintArchive();
       var prepared = action === 'enable' || action === 'run';
       var timerWasEnabled = !!(archiveState && archiveState.timer && archiveState.timer.enabled === 'enabled');
@@ -12324,20 +12803,22 @@
         archiveNotice = action === 'run' ? 'started'
           : action === 'install' ? 'installed'
             : action === 'enable' ? 'enabled'
-              : action === 'disable' ? 'disabled' : 'saved';
+              : action === 'disable' ? 'disabled'
+                : action === 'stop' ? '' : 'saved';
         archiveNoticeError = false;
         if (action === 'enable' || action === 'install' || action === 'run') archiveOpen = true;
-        if (action === 'disable') archiveOpen = false;
+        if (action === 'disable') archiveOpen = archiveRunningState(result);
       }).catch(function (error) {
         if (adminAuthCancelled(error)) return;
         archiveNotice = error.message || 'archive action failed';
         archiveNoticeError = true;
+        if (action === 'disable' || action === 'stop') archiveOpen = true;
       }).then(function () {
         archiveBusy = false;
         archiveBusyAction = '';
         if (archiveOpen !== detailsAreOpen()) openDetails(archiveOpen);
         else paintArchive();
-        return loadArchiveStatus();
+        return loadArchiveStatus(action === 'disable');
       });
     }
 
@@ -12355,11 +12836,11 @@
     disclosure.addEventListener('click', function () { openDetails(!detailsAreOpen()); });
     mainSwitch.addEventListener('click', function () {
       if (archiveBusy) return;
-      if (!archiveConfiguredState(archiveState)) {
+      var enabled = archiveState && archiveState.timer && archiveState.timer.enabled === 'enabled';
+      if (!archiveState || !archiveState.installed || (!enabled && !archiveConfiguredState(archiveState))) {
         openDetails(true);
         return;
       }
-      var enabled = archiveState.timer && archiveState.timer.enabled === 'enabled';
       if (!enabled) openDetails(true);
       performArchiveAction(enabled ? 'disable' : 'enable');
     });
@@ -12398,9 +12879,16 @@
     adminPollT = setInterval(loadArchiveStatus, 10000);
   }
 
+  function stationVersionRow(version) {
+    var label = version && version.ok && typeof version.release === 'string' ? version.release : 'unavailable';
+    return '<div class="menu-row"><span class="label">Avian Visitors version</span>'
+      + '<span class="hint">' + adminEsc(label) + '</span></div>';
+  }
+
   function renderAdminSettings() {
     if (settingsInfoCleanup) settingsInfoCleanup();
     if (settingsAccessCleanup) settingsAccessCleanup();
+    if (window.AVIAN_BUNDLES) window.AVIAN_BUNDLES.unmount();
     adminBody.innerHTML = '<p style="font:11px ui-monospace,monospace;color:var(--ink-soft);text-align:center">loading settings...</p>';
     Promise.all([
       adminFetch('./avian/api/config.php', { credentials: 'same-origin', cache: 'no-store' })
@@ -12432,6 +12920,10 @@
           if (adminAuthCancelled(error)) throw error;
           return { ok: false, error: 'archive controls unavailable', failure_kind: 'network' };
         }),
+      adminJson('./avian/api/birdnet-status.php?action=version').catch(function (error) {
+        if (adminAuthCancelled(error)) throw error;
+        return null;
+      }),
     ])
       .then(function (parts) {
         var cfg = parts[0];
@@ -12463,13 +12955,14 @@
           '<div class="admin-settings">'
           + '<section>'
           + themeRow()
+          + (window.AVIAN_BUNDLES ? window.AVIAN_BUNDLES.rowMarkup() : '')
           + labelsRow()
           + atlasAlwaysAllRow()
           + atlasClassicRow()
           + settingsText('SITE_NAME', 'Station name', v.SITE_NAME || 'BirdNET-Pi', 60)
           + '</section><section>'
           + settingsSlider('CONFIDENCE', 'Confidence threshold', 'min score to log a detection', v.CONFIDENCE, 0.1, 0.95, 0.05, 2, 0.7)
-          + settingsSlider('SF_THRESH', 'Range filter', 'min likelihood a species is here this week', v.SF_THRESH, 0.001, 0.5, 0.001, 3, 0.03)
+          + settingsSlider('SF_THRESH', 'Range filter', 'min likelihood a species is here this week', v.SF_THRESH, 0.0005, 0.5, 0.0005, 4, 0.03)
           + settingsSlider('SENSITIVITY', 'Sensitivity', 'sigmoid slope on the classifier output', v.SENSITIVITY, 0.5, 1.5, 0.05, 2, 1.25)
           + settingsSlider('OVERLAP', 'Chunk overlap', 'seconds re-analyzed per pass', v.OVERLAP, 0, 2.5, 0.1, 1, 0.0)
           + settingsToggle('RESET_AT_MIDNIGHT', 'Reset at midnight', 'keep time windows inside the current day', !!v.RESET_AT_MIDNIGHT)
@@ -12488,6 +12981,7 @@
           ])
           + '</section>'
           + cutoutsNote
+          + '<section>' + stationVersionRow(parts[4]) + '</section>'
           + '<div class="menu-save-row">'
           + '  <span class="save-state" id="saveState"></span>'
           + '</div>'
@@ -12496,9 +12990,9 @@
         if (cutCopy) cutCopy.addEventListener('click', function () {
           var t = document.getElementById('cutCmd').textContent;
           adminCopyText(t).then(function () {
-            cutCopy.textContent = 'copied';
-            setTimeout(function () { cutCopy.textContent = 'copy command'; }, 1600);
-          }).catch(function () { cutCopy.textContent = 'copy failed'; });
+            cutCopy.textContent = 'Kopiert';
+            setTimeout(function () { cutCopy.textContent = 'Befehl kopieren'; }, 1600);
+          }).catch(function () { cutCopy.textContent = 'Kopieren fehlgeschlagen'; });
         });
         var pin = document.getElementById('stationEdit');
         if (pin) pin.addEventListener('click', function () {
@@ -12516,6 +13010,14 @@
         wireBirdweatherControl(adminBody, birdweather);
         wireArchiveControl(adminBody, archive);
         wireSettingsInfo(adminBody);
+        if (window.AVIAN_BUNDLES) {
+          window.AVIAN_BUNDLES.mount({
+            root: adminBody,
+            latitude: v.LATITUDE,
+            longitude: v.LONGITUDE,
+            refreshArtwork: function (active) { return refreshBundleArtwork(active); }
+          });
+        }
         if (pendingAdminNotice) {
           var noticeTarget = adminBody.querySelector('[data-lan-auth-status]');
           if (noticeTarget) {
@@ -12711,7 +13213,7 @@
     var sequence = 0;
     adminBody.innerHTML =
       '<div class="admin-logs-toolbar">'
-      + '  <label>unit</label><select id="adminLogsUnit">'
+      + '  <label>Dienst</label><select id="adminLogsUnit">'
       // php-fpm unit name differs per Debian version (8.2 on Bookworm,
       // 8.4 on Trixie). List all three so the dropdown has the right one
       // regardless of host - birdnet-status.php's ALLOWED_UNITS already
@@ -12719,9 +13221,9 @@
       + ['birdnet_recording', 'birdnet_analysis', 'birdnet_log', 'birdnet_stats', 'spectrogram_viewer', 'livestream', 'icecast2', 'caddy', 'php8.4-fpm', 'php8.3-fpm', 'php8.2-fpm']
         .map(function (u) { return '<option value="' + u + '">' + u + '</option>'; }).join('')
       + '  </select>'
-      + '  <label>lines</label><input id="adminLogsLines" type="number" value="120" min="20" max="500" step="20">'
+      + '  <label>Zeilen</label><input id="adminLogsLines" type="number" value="120" min="20" max="500" step="20">'
       + '</div>'
-      + '<div class="admin-logs-pane" id="adminLogsOut">loading...</div>';
+      + '<div class="admin-logs-pane" id="adminLogsOut">Wird geladen ...</div>';
     var pane = document.getElementById('adminLogsOut');
     var sel = document.getElementById('adminLogsUnit');
     var linesIn = document.getElementById('adminLogsLines');
@@ -12739,7 +13241,7 @@
           var j = null;
           try { j = JSON.parse(res.raw); } catch (e) { }
           if (res.status !== 200 || !j) {
-            pane.textContent = 'pi unreachable - ' + (j && j.error ? j.error : 'no data');
+            pane.textContent = 'Pi nicht erreichbar – ' + (j && j.error ? j.error : 'keine Daten');
             return;
           }
           pane.textContent = sudoBlocked(j.text) ? SUDO_HINT : (j.text || '(empty)');
@@ -12747,7 +13249,7 @@
         }).catch(function (error) {
           if (request !== sequence) return;
           if (adminAuthCancelled(error)) return;
-          pane.textContent = 'pi unreachable - ' + (error.message || 'no data');
+          pane.textContent = 'Pi nicht erreichbar – ' + (error.message || 'keine Daten');
         });
     }
     tick();
@@ -12851,22 +13353,27 @@
     ], 'services', 'reinstall');
     html += '</div>';
 
-    html += '<h2 class="admin-section-head">your data</h2>';
+    html += '<h2 class="admin-section-head">Deine Daten</h2>';
     html += '<div class="admin-actions-grid">';
     function dataCard(title, desc, what) {
       var snapshot = educatorExportSnapshot(what);
       var directRequired = educatorSavedExportNeedsDirect(snapshot);
       return '<a class="admin-action" data-admin-export data-export-scope="' + what + '"'
         + (directRequired ? ' aria-disabled="true"' : ' href="' + adminAttr(educatorExportUrl(snapshot)) + '" download') + '>'
-        + '<span class="run">download</span>'
+        + '<span class="run">Herunterladen</span>'
         + '<h4>' + adminEsc(title) + '</h4>'
         + '<p>' + adminEsc(desc) + '</p>'
         + '<span class="state out" data-export-status role="status" aria-live="polite">'
         + (directRequired ? adminEsc(educatorSavedExportMessage()) : '') + '</span>'
         + '</a>';
     }
-    html += dataCard('detections', 'every detection as csv: date, species, confidence, file', 'detections');
-    html += dataCard('recordings', 'every clip as tar, by date and species. can run to many gb', 'recordings');
+    html += '<a class="admin-action" href="./avian/api/export.php?what=bundle" download>'
+      + '<span class="run">Prüfen und herunterladen</span>'
+      + '<h4>Illustrationspaket exportieren</h4>'
+      + '<p>Prüfe deine Illustrationen und lade anschließend ein fertiges ZIP-Archiv für den Upload herunter.</p>'
+      + '</a>';
+    html += dataCard('Erkennungen', 'Alle Erkennungen als CSV: Datum, Art, Sicherheit und Datei', 'detections');
+    html += dataCard('Aufnahmen', 'Alle Clips als TAR-Archiv, nach Datum und Art sortiert; kann mehrere GB groß sein', 'recordings');
     html += '</div>';
     adminBody.innerHTML = html;
     adminBody.querySelectorAll('[data-admin-export]').forEach(function (link) {
@@ -12943,7 +13450,7 @@
         if (adminAuthCancelled(error)) return;
         adminBody.querySelectorAll('.tool-card .badge').forEach(function (b) {
           b.dataset.live = 'unknown';
-          b.querySelector('.now').textContent = 'unknown';
+          b.querySelector('.now').textContent = 'unbekannt';
         });
       });
     }
@@ -12955,10 +13462,10 @@
       card.addEventListener('click', function () {
         var unit = card.dataset.unit;
         if (card.dataset.busy) return;
-        if (!confirm('restart ' + unit + '?')) return;
+        if (!confirm(unit + ' neu starten?')) return;
         card.dataset.busy = '1';
         var out = card.querySelector('.state');
-        out.textContent = 'restarting...';
+        out.textContent = 'Neustart läuft ...';
         card.setAttribute('data-state', 'busy');
         adminFetch('./avian/api/birdnet-status.php?action=restart&unit=' + encodeURIComponent(unit), {
           method: 'POST', credentials: 'same-origin',
@@ -13420,7 +13927,7 @@
     }
     if (loadingEl) {
       loadingEl.style.display = '';
-      loadingEl.textContent = 'rendering spectrogram...';
+      loadingEl.textContent = 'Spektrogramm wird erstellt ...';
     }
 
     function done() {
@@ -13593,7 +14100,7 @@
       button.setAttribute('aria-label', 'Recording unavailable');
       button.disabled = true;
       var time = row.querySelector('.rec-player-time');
-      if (time) time.textContent = 'unavailable';
+      if (time) time.textContent = 'nicht verfügbar';
     }
     function trySource(index) {
       if (token !== modalAudioToken || audio !== modalAudio) return;
@@ -13673,8 +14180,67 @@
   }
 
   var modalRecordings = document.getElementById('modalRecordings');
+  var correctingDetection = false;
+  async function markRecordingIncorrect(button) {
+    var row = button.closest('.rec-row');
+    if (!row || adminAccessState !== 'unlocked' || correctingDetection) return;
+    var sci = button.dataset.sci;
+    var when = row.querySelector('.date-time').textContent;
+    if (!confirm('Die Erkennung von ' + sci + ' am ' + when + ' als Fehlbestimmung markieren?\n\n'
+      + 'Dadurch wird eine Erkennung dauerhaft aus den Stations- und Hörzeitraum-Statistiken entfernt. Die Aufnahme bleibt gespeichert.')) return;
+    var status = document.getElementById('modalCorrectionStatus');
+    var request = POSTCARD_CONTENT_REQUEST;
+    var hadFocus = document.activeElement === button;
+    correctingDetection = true;
+    button.disabled = true;
+    status.textContent = 'Erkennung wird aktualisiert …';
+    try {
+      var response = await adminFetch('./avian/api/mark-incorrect.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Avian-Action': '1' },
+        body: JSON.stringify({ id: educatorDetectionId(row.dataset.detection), key: button.dataset.key }),
+      });
+      var result = await response.json();
+      var stale = response.status === 409;
+      if (!stale && (!response.ok || result.ok !== true)) throw new Error(result.error || 'Lade die Aufnahmen neu und versuche es erneut.');
+      // Discard older in-flight snapshots, decoded audio, and cached counts.
+      // DB aggregates and Educators capture membership are computed on read.
+      var stillHere = request === POSTCARD_CONTENT_REQUEST && row.isConnected
+        && postcardModal.getAttribute('aria-hidden') === 'false';
+      resetScopedDataCaches();
+      clearEducatorCountState();
+      resetEducatorCaptureArchive();
+      educatorStateRequest += 1;
+      educatorAcceptedSignature = '';
+      refreshAll(false);
+      if (stillHere) {
+        var scope = educatorScopeRequest();
+        populatePostcard(sci, row.dataset.edu, scope.generation, scope.revision, scope.stateKey, scope.stateRevision);
+        openPostcardPanel(postcardRecordingsPanel);
+        postcardRecordingsPanel.querySelector('summary').focus();
+        status.textContent = stale ? 'Die Liste hat sich geändert. Prüfe eine Aufnahme, bevor du es erneut versuchst.'
+          : 'Erkennung entfernt. Aufnahme bleibt gespeichert.';
+      } else if (postcardModal.getAttribute('aria-hidden') === 'false') {
+        var openPanel = postcardPanelTarget;
+        populatePostcard(document.getElementById('modalSci').textContent, activePostcardEducatorScope);
+        settlePostcardPanels(openPanel);
+      }
+    } catch (error) {
+      if (request === POSTCARD_CONTENT_REQUEST && row.isConnected) {
+        status.textContent = adminAuthCancelled(error) ? 'Entsperre die Admin-Funktionen und lade die Aufnahmen erneut.'
+          : error.message || 'Lade die Aufnahmen neu und versuche es erneut.';
+      }
+    } finally {
+      correctingDetection = false;
+      button.disabled = false;
+      if (hadFocus && button.isConnected && document.activeElement === document.body
+        && adminAccessState === 'unlocked' && postcardModal.getAttribute('aria-hidden') === 'false') button.focus();
+    }
+  }
   modalRecordings.addEventListener('click', function (ev) {
     if (!ev.target.closest) return;
+    var correct = ev.target.closest('.rec-correct');
+    if (correct) { markRecordingIncorrect(correct); return; }
     var play = ev.target.closest('.rec-player-toggle');
     if (play) {
       playModalRecording(play.closest('.rec-row'));
